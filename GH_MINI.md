@@ -49,6 +49,8 @@ Windows: download `gh-mini-mcp-windows-amd64.exe` from the [releases](https://gi
 
 Both tools act with the host's authenticated `gh` session (`gh auth login` as the service user; set `GH_CONFIG_DIR` if its config lives elsewhere). Token scopes: `repo`, plus `workflow` to push changes under `.github/workflows/`.
 
+Use **gh v2.73.0 or newer**. Older versions query Projects (classic), which GitHub has sunset, so `gh pr edit`/`pr view`/`issue view` fail with `GraphQL: Projects (classic) is being deprecated`. Distribution packages are often older (Debian trixie ships 2.46.0); install from [GitHub's package repository](https://github.com/cli/cli/blob/trunk/docs/install_linux.md) instead.
+
 ### `apply_patch`
 
 Keeps one blobless clone per repository in `REPO_CACHE_DIR`. Each call clones on first use (or after expiry) or runs `git fetch --prune`, force-checks out the target branch from `origin` and cleans the worktree, then runs `git apply` → `git commit` → `git push origin HEAD:<branch>`. Git authenticates via `gh auth git-credential`; no credentials are written to the clone. Clones unused for `REPO_CACHE_TTL` (default 4h) are deleted: the cache is checked on startup and every `REPO_CACHE_CHECK_INTERVAL` (default hourly), and an expired clone is re-cloned instead of reused. Calls for the same repository are serialized.
@@ -63,12 +65,26 @@ Keeps one blobless clone per repository in `REPO_CACHE_DIR`. Each call clones on
 
 ### `gh_cli`
 
-Runs `gh` via `exec` (no shell). Allowed subcommands: `issue`, `pr`, `run`, `workflow`, `release`, and `repo view` / `repo list` only. Output above 32 KB is truncated.
+Runs `gh` via `exec` (no shell). Allowed subcommands: `issue`, `pr`, `run`, `workflow`, `release`, `api`, and `repo view` / `repo list` only. Output above 32 KB is truncated (use `--jq` to keep `gh api` output small).
+
+`gh api` gives full REST/GraphQL access with the host's token, with guards against reading local files or switching hosts: `-F/--field key=@file` is rejected (use `-f`, an inline `-F` value, or the `input` argument), `--input` only accepts `-` (fed from `input`), and `--hostname` is rejected. `gh api` has no `-R`, so the `repo` argument is passed as `GH_REPO` and fills the `{owner}`/`{repo}` placeholders. `ALLOWED_REPOS` only checks the `repo` argument and cannot restrict endpoints named inside `gh api` paths.
 
 | Argument | Type | Description |
 | :--- | :--- | :--- |
 | `args` | `string[]`, required | e.g. `["pr", "list"]`, `["run", "view", "12345", "--log-failed"]` |
-| `repo` | `string`, optional | Appended as `-R owner/name` unless `args` already has `-R`/`--repo` |
+| `repo` | `string`, optional | Appended as `-R owner/name` unless `args` already has `-R`/`--repo`; for `gh api`, sets the `{owner}/{repo}` placeholders |
+| `input` | `string`, optional | `gh api` only: request body sent via `--input -`, e.g. a JSON object |
+
+Examples:
+
+```jsonc
+// Edit a PR title
+{ "repo": "maple-font", "args": ["api", "repos/{owner}/{repo}/pulls/882", "-X", "PATCH", "-f", "title=New title"] }
+// Create an issue with a JSON body
+{ "repo": "maple-font", "args": ["api", "repos/{owner}/{repo}/issues", "-X", "POST"], "input": "{\"title\":\"Bug\",\"labels\":[\"bug\"]}" }
+// GraphQL
+{ "args": ["api", "graphql", "-f", "query=query { viewer { login } }", "--jq", ".data.viewer.login"] }
+```
 
 ### Environment
 
@@ -83,7 +99,7 @@ Runs `gh` via `exec` (no shell). Allowed subcommands: `issue`, `pr`, `run`, `wor
 
 Proxy secrets (`GITHUB_CLIENT_SECRET`, `PASSWORD`, `AUTH_HMAC_SECRET`, …) are removed from the environment of `git`/`gh` child processes.
 
-The server identifies itself as `gh-mini-mcp`, title **GH Mini**, with the GitHub favicon as icon.
+The server identifies itself as `gh-mini-mcp`, title **GH Mini**, with an inline 32×32 PNG GitHub mark (data URI) as icon, so clients need no external fetch.
 
 ## systemd example
 
