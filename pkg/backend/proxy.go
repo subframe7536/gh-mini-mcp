@@ -114,7 +114,19 @@ func setupProxy(ctx context.Context, logger *zap.Logger, tr transport.Bidirectio
 		c.Close()
 		return nil, nil, fmt.Errorf("failed to initialize MCP client: %w", err)
 	}
-	s := server.NewMCPServer(init.ServerInfo.Name, init.ServerInfo.Version)
+	// Relay the backend's display metadata (title, website, icons) so clients
+	// can show the server the same way they would without the proxy.
+	var serverOpts []server.ServerOption
+	if init.ServerInfo.Title != "" {
+		serverOpts = append(serverOpts, server.WithTitle(init.ServerInfo.Title))
+	}
+	if init.ServerInfo.WebsiteURL != "" {
+		serverOpts = append(serverOpts, server.WithWebsiteURL(init.ServerInfo.WebsiteURL))
+	}
+	if len(init.ServerInfo.Icons) > 0 {
+		serverOpts = append(serverOpts, server.WithIcons(init.ServerInfo.Icons...))
+	}
+	s := server.NewMCPServer(init.ServerInfo.Name, init.ServerInfo.Version, serverOpts...)
 	if init.Capabilities.Tools != nil {
 		tools, err := listToolsPreservingSchema(ctx, tr)
 		if err != nil {
