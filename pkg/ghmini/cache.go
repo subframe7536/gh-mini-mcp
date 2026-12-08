@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const lastUsedMarker = "gh-minimal-mcp-last-used"
+const lastUsedMarker = "gh-mini-mcp-last-used"
 
 type applyPatchInput struct {
 	Repo          string

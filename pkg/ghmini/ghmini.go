@@ -22,7 +22,7 @@ import (
 
 const (
 	// Name is the MCP serverInfo name of the built-in backend.
-	Name = "gh-minimal-mcp"
+	Name = "gh-mini-mcp"
 	// Title is the human-readable serverInfo title.
 	Title = "GH Mini"
 	// IconURL is the serverInfo icon.

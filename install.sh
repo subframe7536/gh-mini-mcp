@@ -2,14 +2,14 @@
 # Install, upgrade or uninstall gh-mini-mcp (mcp-auth-proxy fork with the
 # built-in gh-mini backend) from GitHub Releases.
 #
-#   curl -fsSL https://raw.githubusercontent.com/subframe7536/gh-minimal-mcp/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/subframe7536/gh-minimal-mcp/main/install.sh | sh -s -- upgrade
-#   curl -fsSL https://raw.githubusercontent.com/subframe7536/gh-minimal-mcp/main/install.sh | sh -s -- uninstall
+#   curl -fsSL https://raw.githubusercontent.com/subframe7536/gh-mini-mcp/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/subframe7536/gh-mini-mcp/main/install.sh | sh -s -- upgrade
+#   curl -fsSL https://raw.githubusercontent.com/subframe7536/gh-mini-mcp/main/install.sh | sh -s -- uninstall
 #
 # Run with --help for all commands and options.
 set -eu
 
-REPO="${GH_MINI_MCP_REPO:-subframe7536/gh-minimal-mcp}"
+REPO="${GH_MINI_MCP_REPO:-subframe7536/gh-mini-mcp}"
 NAME="gh-mini-mcp"
 TAG_PREFIX="gh-mini-v"
 VERSION="${GH_MINI_MCP_VERSION:-latest}"
@@ -49,7 +49,7 @@ Options:
 Services are the units in /etc/systemd/system whose unit file references the
 installed binary path; they are restarted after install/upgrade.
 
-Pipe usage: curl -fsSL https://raw.githubusercontent.com/subframe7536/gh-minimal-mcp/main/install.sh | sh -s -- <command> [options]
+Pipe usage: curl -fsSL https://raw.githubusercontent.com/subframe7536/gh-mini-mcp/main/install.sh | sh -s -- <command> [options]
 EOF
 }
 
@@ -264,7 +264,7 @@ do_uninstall() {
     say "Removed $target"
   fi
 
-  user_cache="${XDG_CACHE_HOME:-${HOME:-/nonexistent}/.cache}/gh-minimal-mcp"
+  user_cache="${XDG_CACHE_HOME:-${HOME:-/nonexistent}/.cache}/gh-mini-mcp"
   [ -d "$user_cache" ] && leftovers="$leftovers $user_cache"
   if [ -n "$leftovers" ]; then
     say "Not deleted (remove manually if no longer needed):"

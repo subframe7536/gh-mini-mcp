@@ -1,6 +1,6 @@
 # MCP Auth Proxy
 
-> **Fork note:** `subframe7536/gh-minimal-mcp` is a fork of mcp-auth-proxy that adds a built-in `gh-mini` backend and ships a single `gh-mini-mcp` binary (proxy + GitHub tools). See [GH_MINI.md](GH_MINI.md). Upstream: [sigbit/mcp-auth-proxy](https://github.com/sigbit/mcp-auth-proxy).
+> **Fork note:** `subframe7536/gh-mini-mcp` is a fork of mcp-auth-proxy that adds a built-in `gh-mini` backend and ships a single `gh-mini-mcp` binary (proxy + GitHub tools). See [GH_MINI.md](GH_MINI.md). Upstream: [sigbit/mcp-auth-proxy](https://github.com/sigbit/mcp-auth-proxy).
 
 ![Secure your MCP server with OAuth 2.1 — in a minute](./mcp-auth-proxy.svg)
 

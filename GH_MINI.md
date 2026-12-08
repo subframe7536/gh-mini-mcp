@@ -20,11 +20,11 @@ Everything else (providers, flags, env vars) is upstream `mcp-auth-proxy`; see t
 
 ```bash
 # install (default command)
-curl -fsSL https://raw.githubusercontent.com/subframe7536/gh-minimal-mcp/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/subframe7536/gh-mini-mcp/main/install.sh | sh
 # upgrade an existing installation and restart services that use it
-curl -fsSL https://raw.githubusercontent.com/subframe7536/gh-minimal-mcp/main/install.sh | sh -s -- upgrade
+curl -fsSL https://raw.githubusercontent.com/subframe7536/gh-mini-mcp/main/install.sh | sh -s -- upgrade
 # stop/disable those services and remove the binary (add --purge to delete their unit files)
-curl -fsSL https://raw.githubusercontent.com/subframe7536/gh-minimal-mcp/main/install.sh | sh -s -- uninstall
+curl -fsSL https://raw.githubusercontent.com/subframe7536/gh-mini-mcp/main/install.sh | sh -s -- uninstall
 ```
 
 [`install.sh`](install.sh) downloads the `gh-mini-mcp` release binary for Linux (`amd64`/`arm64`) or macOS (`arm64`), verifies it against `SHA256SUMS`, and installs it atomically to `/usr/local/bin/gh-mini-mcp` (using `sudo` if needed). "Services" are the units in `/etc/systemd/system` whose unit file references the binary path.
@@ -43,7 +43,7 @@ curl -fsSL https://raw.githubusercontent.com/subframe7536/gh-minimal-mcp/main/in
 | `--force` | `install`/`upgrade`: reinstall the same version |
 | `--purge` | `uninstall`: also delete the services' unit files |
 
-Windows: download `gh-mini-mcp-windows-amd64.exe` from the [releases](https://github.com/subframe7536/gh-minimal-mcp/releases).
+Windows: download `gh-mini-mcp-windows-amd64.exe` from the [releases](https://github.com/subframe7536/gh-mini-mcp/releases).
 
 ## Tools
 
@@ -77,13 +77,13 @@ Runs `gh` via `exec` (no shell). Allowed subcommands: `issue`, `pr`, `run`, `wor
 | `GITHUB_OWNER` | Default owner for `repo` without `owner/` |
 | `ALLOWED_REPOS` | Optional comma-separated allowlist (`name` or `owner/name`) for `apply_patch` and `gh_cli`'s `repo` argument |
 | `GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL` | Commit identity (default: `GITHUB_OWNER` / `<name>@users.noreply.github.com`) |
-| `REPO_CACHE_DIR` | Clone cache (default: `<user cache dir>/gh-minimal-mcp`) |
+| `REPO_CACHE_DIR` | Clone cache (default: `<user cache dir>/gh-mini-mcp`) |
 | `REPO_CACHE_TTL` | Keep unused clones this long (Go duration, default `4h`) |
 | `REPO_CACHE_CHECK_INTERVAL` | How often expired clones are looked for and deleted (Go duration, default `1h`) |
 
 Proxy secrets (`GITHUB_CLIENT_SECRET`, `PASSWORD`, `AUTH_HMAC_SECRET`, …) are removed from the environment of `git`/`gh` child processes.
 
-The server identifies itself as `gh-minimal-mcp`, title **GH Mini**, with the GitHub favicon as icon.
+The server identifies itself as `gh-mini-mcp`, title **GH Mini**, with the GitHub favicon as icon.
 
 ## systemd example
 
@@ -108,7 +108,7 @@ Environment=GH_NO_UPDATE_NOTIFIER=1
 UMask=0077
 ExecStart=/usr/local/bin/gh-mini-mcp \
   --builtin gh-mini \
-  --external-url https://gh-mini.example.com \
+  --external-url https://gh-mini-mcp.example.com \
   --listen 127.0.0.1:8081 \
   --no-auto-tls \
   --trusted-proxies 127.0.0.1 \
