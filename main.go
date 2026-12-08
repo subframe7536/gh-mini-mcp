@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/sigbit/mcp-auth-proxy/v2/pkg/backend"
+	"github.com/sigbit/mcp-auth-proxy/v2/pkg/ghmini"
 	mcpproxy "github.com/sigbit/mcp-auth-proxy/v2/pkg/mcp-proxy"
 	"github.com/sigbit/mcp-auth-proxy/v2/pkg/repository"
 	"github.com/spf13/cobra"
@@ -228,9 +231,12 @@ func newRootCommand(run proxyRunnerFunc) *cobra.Command {
 	var consentDescription string
 	var httpStreamingOnly bool
 	var trustedProxies string
+	var builtinBackend string
+	var builtinStdio bool
 
 	rootCmd := &cobra.Command{
-		Use: "mcp-warp",
+		Use:     "mcp-warp",
+		Version: ghmini.Version,
 		PreRunE: func(cmd *cobra.Command, args []string) error {
 			duration, err := time.ParseDuration(refreshTokenGracePeriod)
 			if err != nil || duration < 0 {
@@ -240,6 +246,19 @@ func newRootCommand(run proxyRunnerFunc) *cobra.Command {
 			return nil
 		},
 		Run: func(cmd *cobra.Command, args []string) {
+			if builtinStdio {
+				if builtinBackend != "" && builtinBackend != backend.BuiltinGhMini {
+					fmt.Fprintf(os.Stderr, "unknown builtin backend %q (available: %s)\n", builtinBackend, backend.BuiltinGhMini)
+					os.Exit(1)
+				}
+				if err := ghmini.ServeStdio(context.Background()); err != nil {
+					fmt.Fprintln(os.Stderr, err)
+					os.Exit(1)
+				}
+				return
+			}
+			mcpproxy.BuiltinBackend = builtinBackend
+
 			googleAllowedUsersList := splitCSV(googleAllowedUsers)
 			googleAllowedWorkspacesList := splitCSV(googleAllowedWorkspaces)
 			githubAllowedUsersList := splitCSV(githubAllowedUsers)
@@ -374,6 +393,11 @@ func newRootCommand(run proxyRunnerFunc) *cobra.Command {
 
 	rootCmd.Flags().StringVar(&consentTitle, "consent-title", getEnvWithDefault("CONSENT_TITLE", ""), "Optional title shown on the OAuth consent page")
 	rootCmd.Flags().StringVar(&consentDescription, "consent-description", getEnvWithDefault("CONSENT_DESCRIPTION", ""), "Optional explanation shown on the OAuth consent page")
+
+	// Built-in backend (fork: gh-mini)
+	rootCmd.Flags().StringVar(&builtinBackend, "builtin", getEnvWithDefault("BUILTIN_BACKEND", ""), "Serve a built-in MCP backend instead of a proxy target (available: gh-mini)")
+	rootCmd.Flags().BoolVar(&builtinStdio, "builtin-stdio", getEnvBoolWithDefault("BUILTIN_STDIO", false), "Serve the built-in gh-mini backend on stdio without authentication, then exit")
+	rootCmd.SetVersionTemplate("gh-mini-mcp {{.Version}}\n")
 
 	return rootCmd
 }

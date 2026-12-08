@@ -38,6 +38,10 @@ var ServerShutdownTimeout = 5 * time.Second
 
 var newProxyRouter = proxy.NewProxyRouter
 
+// BuiltinBackend selects an MCP backend compiled into this binary (e.g.
+// "gh-mini") instead of proxying to a command or URL. Set by --builtin.
+var BuiltinBackend string
+
 func Run(
 	listen string,
 	tlsListen string,
@@ -144,12 +148,24 @@ func Run(
 		return fmt.Errorf("failed to build logger: %w", err)
 	}
 
-	if len(proxyTarget) == 0 {
+	if BuiltinBackend != "" && len(proxyTarget) > 0 {
+		return fmt.Errorf("builtin backend %q cannot be combined with a proxy target", BuiltinBackend)
+	}
+	if BuiltinBackend == "" && len(proxyTarget) == 0 {
 		return fmt.Errorf("proxy target must be specified")
 	}
 	var be backend.Backend
 	var beHandler http.Handler
-	if proxyURL, err := url.Parse(proxyTarget[0]); err == nil && (proxyURL.Scheme == "http" || proxyURL.Scheme == "https") {
+	if BuiltinBackend != "" {
+		be, err = backend.NewBuiltinBackend(logger, BuiltinBackend)
+		if err != nil {
+			return err
+		}
+		beHandler, err = be.Run(ctx)
+		if err != nil {
+			return fmt.Errorf("failed to create builtin backend: %w", err)
+		}
+	} else if proxyURL, err := url.Parse(proxyTarget[0]); err == nil && (proxyURL.Scheme == "http" || proxyURL.Scheme == "https") {
 		var err error
 		be, err = backend.NewTransparentBackend(logger, proxyURL, trustedProxy)
 		if err != nil {
