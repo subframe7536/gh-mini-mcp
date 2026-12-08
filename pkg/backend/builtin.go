@@ -52,6 +52,7 @@ func (b *BuiltinBackend) Run(ctx context.Context) (http.Handler, error) {
 		zap.String("version", ghmini.Version),
 		zap.String("cacheDir", cfg.CacheDir),
 		zap.Duration("cacheTTL", cfg.CacheTTL),
+		zap.Duration("cacheCheckInterval", cfg.CacheCheckInterval),
 	)
 	return server.NewStreamableHTTPServer(
 		s,

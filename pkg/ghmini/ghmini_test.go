@@ -271,6 +271,7 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("GIT_AUTHOR_EMAIL", "")
 	t.Setenv("REPO_CACHE_DIR", "/tmp/x")
 	t.Setenv("REPO_CACHE_TTL", "90m")
+	t.Setenv("REPO_CACHE_CHECK_INTERVAL", "")
 	cfg, err := ConfigFromEnv()
 	if err != nil {
 		t.Fatal(err)
@@ -278,8 +279,57 @@ func TestConfigFromEnv(t *testing.T) {
 	if cfg.AuthorName != "me" || cfg.AuthorEmail != "me@users.noreply.github.com" || cfg.CacheDir != "/tmp/x" || cfg.CacheTTL != 90*time.Minute {
 		t.Fatalf("unexpected config: %+v", cfg)
 	}
-	t.Setenv("REPO_CACHE_TTL", "-1h")
-	if _, err := ConfigFromEnv(); err == nil {
-		t.Fatal("expected invalid TTL error")
+	if cfg.CacheCheckInterval != time.Hour {
+		t.Fatalf("default check interval = %v, want 1h", cfg.CacheCheckInterval)
+	}
+	t.Setenv("REPO_CACHE_CHECK_INTERVAL", "15m")
+	if cfg, err = ConfigFromEnv(); err != nil || cfg.CacheCheckInterval != 15*time.Minute {
+		t.Fatalf("check interval = %v, err = %v", cfg.CacheCheckInterval, err)
+	}
+	for env, bad := range map[string]string{"REPO_CACHE_TTL": "-1h", "REPO_CACHE_CHECK_INTERVAL": "soon"} {
+		t.Setenv(env, bad)
+		if _, err := ConfigFromEnv(); err == nil {
+			t.Fatalf("expected error for %s=%s", env, bad)
+		}
+		t.Setenv(env, "")
+	}
+}
+
+func TestServerPeriodicEviction(t *testing.T) {
+	dir := t.TempDir()
+	stale := filepath.Join(dir, "o", "stale", ".git")
+	if err := os.MkdirAll(stale, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, err := NewServer(ctx, Config{CacheDir: dir, CacheTTL: time.Hour, CacheCheckInterval: 20 * time.Millisecond}); err != nil {
+		t.Fatal(err)
+	}
+	// The startup sweep removes the clone without a last-used marker.
+	if _, err := os.Stat(filepath.Dir(stale)); !os.IsNotExist(err) {
+		t.Fatalf("stale clone not removed at startup: %v", err)
+	}
+	// A clone that expires later is removed by the periodic check.
+	marker := filepath.Join(dir, "o", "later", ".git", lastUsedMarker)
+	if err := os.MkdirAll(filepath.Dir(marker), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(marker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(marker, old, old); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "o", "later")); os.IsNotExist(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("expired clone not removed by periodic check")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

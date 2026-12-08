@@ -28,14 +28,14 @@ const (
 	// IconURL is the serverInfo icon.
 	IconURL = "https://github.githubassets.com/favicons/favicon.svg"
 
-	defaultCacheTTL = 4 * time.Hour
-	evictInterval   = 10 * time.Minute
-	maxGhOutput     = 32768
+	defaultCacheTTL           = 4 * time.Hour
+	defaultCacheCheckInterval = time.Hour
+	maxGhOutput               = 32768
 )
 
 // Version is the gh-mini version. Release builds override it with
 // -ldflags "-X github.com/sigbit/mcp-auth-proxy/v2/pkg/ghmini.Version=<version>".
-var Version = "0.3.0"
+var Version = "0.4.0"
 
 // Config configures the gh-mini tools.
 type Config struct {
@@ -49,18 +49,21 @@ type Config struct {
 	// CacheDir holds cached clones; CacheTTL is how long an unused clone is kept.
 	CacheDir string
 	CacheTTL time.Duration
+	// CacheCheckInterval is how often expired clones are looked for and deleted.
+	CacheCheckInterval time.Duration
 }
 
 // ConfigFromEnv reads GITHUB_OWNER, ALLOWED_REPOS, GIT_AUTHOR_NAME,
-// GIT_AUTHOR_EMAIL, REPO_CACHE_DIR and REPO_CACHE_TTL.
+// GIT_AUTHOR_EMAIL, REPO_CACHE_DIR, REPO_CACHE_TTL and REPO_CACHE_CHECK_INTERVAL.
 func ConfigFromEnv() (Config, error) {
 	cfg := Config{
-		Owner:        os.Getenv("GITHUB_OWNER"),
-		AllowedRepos: parseAllowlist(os.Getenv("ALLOWED_REPOS")),
-		AuthorName:   os.Getenv("GIT_AUTHOR_NAME"),
-		AuthorEmail:  os.Getenv("GIT_AUTHOR_EMAIL"),
-		CacheDir:     os.Getenv("REPO_CACHE_DIR"),
-		CacheTTL:     defaultCacheTTL,
+		Owner:              os.Getenv("GITHUB_OWNER"),
+		AllowedRepos:       parseAllowlist(os.Getenv("ALLOWED_REPOS")),
+		AuthorName:         os.Getenv("GIT_AUTHOR_NAME"),
+		AuthorEmail:        os.Getenv("GIT_AUTHOR_EMAIL"),
+		CacheDir:           os.Getenv("REPO_CACHE_DIR"),
+		CacheTTL:           defaultCacheTTL,
+		CacheCheckInterval: defaultCacheCheckInterval,
 	}
 	if cfg.AuthorName == "" {
 		cfg.AuthorName = cfg.Owner
@@ -78,21 +81,35 @@ func ConfigFromEnv() (Config, error) {
 		}
 		cfg.CacheDir = filepath.Join(base, Name)
 	}
-	if v := os.Getenv("REPO_CACHE_TTL"); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil || d <= 0 {
-			return Config{}, fmt.Errorf("invalid REPO_CACHE_TTL %q (use a Go duration such as 4h)", v)
+	for _, d := range []struct {
+		env     string
+		target  *time.Duration
+		example string
+	}{
+		{"REPO_CACHE_TTL", &cfg.CacheTTL, "4h"},
+		{"REPO_CACHE_CHECK_INTERVAL", &cfg.CacheCheckInterval, "1h"},
+	} {
+		v := os.Getenv(d.env)
+		if v == "" {
+			continue
 		}
-		cfg.CacheTTL = d
+		parsed, err := time.ParseDuration(v)
+		if err != nil || parsed <= 0 {
+			return Config{}, fmt.Errorf("invalid %s %q (use a Go duration such as %s)", d.env, v, d.example)
+		}
+		*d.target = parsed
 	}
 	return cfg, nil
 }
 
-// NewServer builds the gh-mini MCP server. Expired clones are evicted at start
-// and every 10 minutes until ctx is cancelled.
+// NewServer builds the gh-mini MCP server. Expired clones are deleted at start
+// and then every cfg.CacheCheckInterval (default hourly) until ctx is cancelled.
 func NewServer(ctx context.Context, cfg Config) (*server.MCPServer, error) {
 	if cfg.CacheTTL <= 0 {
 		cfg.CacheTTL = defaultCacheTTL
+	}
+	if cfg.CacheCheckInterval <= 0 {
+		cfg.CacheCheckInterval = defaultCacheCheckInterval
 	}
 	if err := os.MkdirAll(cfg.CacheDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create repo cache dir: %w", err)
@@ -106,7 +123,7 @@ func NewServer(ctx context.Context, cfg Config) (*server.MCPServer, error) {
 	})
 	cache.evictExpired(time.Now())
 	go func() {
-		ticker := time.NewTicker(evictInterval)
+		ticker := time.NewTicker(cfg.CacheCheckInterval)
 		defer ticker.Stop()
 		for {
 			select {
