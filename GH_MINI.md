@@ -16,22 +16,34 @@ Differences from upstream:
 
 Everything else (providers, flags, env vars) is upstream `mcp-auth-proxy`; see the [upstream docs](https://sigbit.github.io/mcp-auth-proxy/).
 
-## Install / Upgrade
+## Install / Upgrade / Uninstall
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/subframe7536/mcp-auth-proxy/main/install.sh | sh
+# install (default command)
+curl -fsSL https://raw.githubusercontent.com/subframe7536/gh-minimal-mcp/main/install.sh | sh
+# upgrade an existing installation and restart services that use it
+curl -fsSL https://raw.githubusercontent.com/subframe7536/gh-minimal-mcp/main/install.sh | sh -s -- upgrade
+# stop/disable those services and remove the binary (add --purge to delete their unit files)
+curl -fsSL https://raw.githubusercontent.com/subframe7536/gh-minimal-mcp/main/install.sh | sh -s -- uninstall
 ```
 
-[`install.sh`](install.sh) downloads the `gh-mini-mcp` release binary for Linux (`amd64`/`arm64`) or macOS (`arm64`), verifies it against `SHA256SUMS`, and installs it atomically to `/usr/local/bin/gh-mini-mcp` (using `sudo` if needed). Rerunning it upgrades in place: it is a no-op when the latest version is installed, and restarts active systemd services in `/etc/systemd/system` whose unit file references the binary.
+[`install.sh`](install.sh) downloads the `gh-mini-mcp` release binary for Linux (`amd64`/`arm64`) or macOS (`arm64`), verifies it against `SHA256SUMS`, and installs it atomically to `/usr/local/bin/gh-mini-mcp` (using `sudo` if needed). "Services" are the units in `/etc/systemd/system` whose unit file references the binary path.
+
+| Command | Description |
+| :--- | :--- |
+| `install` | Default. Installs the requested release; replaces another installed version; no-op for the same version. Restarts active services that use the binary |
+| `upgrade` | Like `install`, but fails if `gh-mini-mcp` is not installed yet |
+| `uninstall` | Stops and disables services that use the binary and removes it. Their config/data paths (`EnvironmentFile`, `StateDirectory`) are listed, never deleted |
 
 | Option | Description |
 | :--- | :--- |
-| `--version <ver>` | Install a specific release, e.g. `0.3.0` (default: latest; env `GH_MINI_MCP_VERSION`) |
+| `--version <ver>` | Install a specific release, e.g. `0.4.0` (default: latest; env `GH_MINI_MCP_VERSION`) |
 | `--dir <path>` | Install directory (default: `/usr/local/bin`; env `INSTALL_DIR`) |
-| `--no-restart` | Do not restart systemd services |
-| `--force` | Reinstall the same version |
+| `--no-restart` | `install`/`upgrade`: do not restart services |
+| `--force` | `install`/`upgrade`: reinstall the same version |
+| `--purge` | `uninstall`: also delete the services' unit files |
 
-Windows: download `gh-mini-mcp-windows-amd64.exe` from the [releases](https://github.com/subframe7536/mcp-auth-proxy/releases).
+Windows: download `gh-mini-mcp-windows-amd64.exe` from the [releases](https://github.com/subframe7536/gh-minimal-mcp/releases).
 
 ## Tools
 
@@ -39,7 +51,7 @@ Both tools act with the host's authenticated `gh` session (`gh auth login` as th
 
 ### `apply_patch`
 
-Keeps one blobless clone per repository in `REPO_CACHE_DIR`. Each call clones on first use (or after expiry) or runs `git fetch --prune`, force-checks out the target branch from `origin` and cleans the worktree, then runs `git apply` → `git commit` → `git push origin HEAD:<branch>`. Git authenticates via `gh auth git-credential`; no credentials are written to the clone. Clones unused for `REPO_CACHE_TTL` (default 4h) are deleted on startup, every 10 minutes, and before reuse. Calls for the same repository are serialized.
+Keeps one blobless clone per repository in `REPO_CACHE_DIR`. Each call clones on first use (or after expiry) or runs `git fetch --prune`, force-checks out the target branch from `origin` and cleans the worktree, then runs `git apply` → `git commit` → `git push origin HEAD:<branch>`. Git authenticates via `gh auth git-credential`; no credentials are written to the clone. Clones unused for `REPO_CACHE_TTL` (default 4h) are deleted: the cache is checked on startup and every `REPO_CACHE_CHECK_INTERVAL` (default hourly), and an expired clone is re-cloned instead of reused. Calls for the same repository are serialized.
 
 | Argument | Type | Description |
 | :--- | :--- | :--- |
@@ -67,6 +79,7 @@ Runs `gh` via `exec` (no shell). Allowed subcommands: `issue`, `pr`, `run`, `wor
 | `GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL` | Commit identity (default: `GITHUB_OWNER` / `<name>@users.noreply.github.com`) |
 | `REPO_CACHE_DIR` | Clone cache (default: `<user cache dir>/gh-minimal-mcp`) |
 | `REPO_CACHE_TTL` | Keep unused clones this long (Go duration, default `4h`) |
+| `REPO_CACHE_CHECK_INTERVAL` | How often expired clones are looked for and deleted (Go duration, default `1h`) |
 
 Proxy secrets (`GITHUB_CLIENT_SECRET`, `PASSWORD`, `AUTH_HMAC_SECRET`, …) are removed from the environment of `git`/`gh` child processes.
 
