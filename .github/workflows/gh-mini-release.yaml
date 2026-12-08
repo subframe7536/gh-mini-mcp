@@ -1,0 +1,94 @@
+name: gh-mini Release
+
+# Builds and publishes the single gh-mini-mcp binary (this fork of
+# mcp-auth-proxy with the built-in gh-mini backend) on gh-mini-v* tags.
+on:
+  push:
+    tags: ["gh-mini-v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "gh-mini version (e.g. 0.3.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - name: Check gofmt
+        run: test -z "$(gofmt -s -l .)"
+      - run: go vet ./...
+      - run: go test ./...
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: arm64
+          - goos: windows
+            goarch: amd64
+            ext: .exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - name: Build binary
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          INPUT_VER: ${{ inputs.version }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${INPUT_VER#v}"
+          else
+            VERSION="${GITHUB_REF_NAME#gh-mini-v}"
+          fi
+          mkdir -p dist
+          go build -trimpath \
+            -ldflags="-s -w -X github.com/sigbit/mcp-auth-proxy/v2/pkg/ghmini.Version=${VERSION}" \
+            -o "dist/gh-mini-mcp-${GOOS}-${GOARCH}${{ matrix.ext }}" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gh-mini-mcp-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_VER: ${{ inputs.version }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${INPUT_VER#v}"
+          else
+            VERSION="${GITHUB_REF_NAME#gh-mini-v}"
+          fi
+          TAG="gh-mini-v${VERSION}"
+          (cd artifacts && sha256sum gh-mini-mcp-* > SHA256SUMS && cat SHA256SUMS)
+          gh release create "${TAG}" artifacts/* --target "${{ github.sha }}" --title "gh-mini ${VERSION}" \
+            --notes "Single-binary gh-mini-mcp ${VERSION}: mcp-auth-proxy fork with the built-in gh-mini backend (apply_patch, gh_cli). See [GH_MINI.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/GH_MINI.md). Install or upgrade: \`curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | sh\`"
