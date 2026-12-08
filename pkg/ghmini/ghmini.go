@@ -25,8 +25,9 @@ const (
 	Name = "gh-mini-mcp"
 	// Title is the human-readable serverInfo title.
 	Title = "GH Mini"
-	// IconURL is the serverInfo icon.
-	IconURL = "https://github.githubassets.com/favicons/favicon.svg"
+	// IconURL is an inline 32x32 PNG data URI (white circle + dark GitHub mark)
+	// for both light/dark UI compatibility without external fetches.
+	IconURL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAEQElEQVR42mNkIBH8////Pz55RkZGRlLMY6SGpZQ4holWlhOrl5EWFpMSGkz0sByfmYykWP7x48f3u/fuv7p33wHWu/cfiL148VKMgYGBQUJC/JWyosIrZyeH367Ojtr8/PyCxIYEIzGW//jx8/u8hYtPzp473/jLl6+8+HzKy8vzKTU54VxiXKw5Bwc7JyFHEHTAq1evX2bmFLy9dOWqFilBrqmhfnPG1Im8UpISUkQ5AJvlL168fB4SGcv48uUrCXLiXVxc7MXaFUsYxMXFJHA5ggmX5T9+/PyekVPwEWa5r4/nMRNjo0uELDU2MrgcHOh/hIGBgeHly1cSmbkF73/+/PkDV1pjxOWAaTPnHOifOMWBgYGBgZWV9df5U0f+sbOzc5w5e+7Shk1bPqooK/8TFRVhY2RkZHj9+vWv23fuMnl5uvNYWZgb/v3776+xhe33r1+/8jAwMDAUF+QeyEhLdsAWClgd8PHjx/cOrl4ssATHycn59eKZY1ykFLMWNk5v3r57JwJLmPt3b/vHz8cngO4AJmy+3713/1Xk1P7v3z/mL1++fibW8t+/f//68fMnB4z/+fMXvr17D1zBFg1YC6K9+w6wIvPTUxJP8PLy8BHrAFZWVra87IyzKGbuRzUTb0l49959cWR+UICfCqk5INDfVxeZf/vuPTGiHfDq9RsRZL6wsLAwqQ4QFBQQYmZm/oNUnogS7YB/f/+iiH/69OkTqQ748uXr579//7IgpSPiKyMhIcH3yPzLV68+JNUBl65cuYMaikLviHaAtpbmE2T+0uWrmEl1wNLlq36imfmUaAdYWVqgaD585Jhx74TJB/7+/feXkMX//v37N23G7AO7du+1QBa3sbL4jbM6Ri8LPn/+8snG0Y35x48fnHXVFUd27trDe/zkKUM1VZU7/r7eTw309QTMTI31kfWcOXf+0oULl95v2rJN4vqNm+rIctzc3F+O7N/1n4eHmxejIMJRpfIlJ8ad/vfvH9OKVWsk+ns7ZHW0ta7fun1Hpbtvov3mrdswEuX27bs+dPb026NbzsDAwJCaFH8G3XK8IcDAwMDw69evn8HhMQ9v3LyllpGWfCA5IVZv2co1l758+cIYGRaiJCsrI4usft/+g6fSs/PN0M3RUFe7tXblEnk2NjZ2bHUBC4yB7gg2Njb2mdMm8YRFxb2Yt2CxpZSkxMnQoABNBkYGRl4eXgzf8PHzcaCLSYiLP581fRIPLsuxttvQwbPnz5/6BITeVNHU/w/DR44eP4uu7tTpMxeQ1fgEhN589vz5U2xmktQsl5SQkFq7col8fk7mAW5u7i+4ogwmwsXF9TUvO+PA2pVL5CUlMFtDRLVecYHPn798Wr12/eHPn798Qpf78uXL51Vr1h369OnzR3xmENUvoEWzHFe8M1Gjf0dJx4SRmCihhcVEJ0JKQoMYvYzkJFJqOhgAXFZ0hnING+EAAAAASUVORK5CYII="
 
 	defaultCacheTTL           = 4 * time.Hour
 	defaultCacheCheckInterval = time.Hour
@@ -137,7 +138,7 @@ func NewServer(ctx context.Context, cfg Config) (*server.MCPServer, error) {
 
 	s := server.NewMCPServer(Name, Version,
 		server.WithTitle(Title),
-		server.WithIcons(mcp.Icon{Src: IconURL, MIMEType: "image/svg+xml", Sizes: []string{"any"}}),
+		server.WithIcons(mcp.Icon{Src: IconURL, MIMEType: "image/png"}),
 		server.WithToolCapabilities(false),
 		server.WithRecovery(),
 	)
