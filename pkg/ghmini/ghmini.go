@@ -2,7 +2,7 @@
 // driving GitHub from an LLM client with the host's authenticated gh session.
 //
 //   - apply_patch: apply a unified diff to a cached clone and push a commit.
-//   - gh_cli: run allowlisted gh subcommands without a shell.
+//   - gh_cli: run allowlisted gh subcommands (including guarded gh api) without a shell.
 package ghmini
 
 import (
@@ -36,7 +36,7 @@ const (
 
 // Version is the gh-mini version. Release builds override it with
 // -ldflags "-X github.com/sigbit/mcp-auth-proxy/v2/pkg/ghmini.Version=<version>".
-var Version = "0.4.0"
+var Version = "0.5.0"
 
 // Config configures the gh-mini tools.
 type Config struct {
@@ -174,25 +174,42 @@ func NewServer(ctx context.Context, cfg Config) (*server.MCPServer, error) {
 		return mcp.NewToolResultText(text), nil
 	})
 	s.AddTool(mcp.NewTool("gh_cli",
-		mcp.WithDescription("Run allowlisted gh CLI subcommands (issue, pr, run, workflow, release, repo view/list) on the host."),
-		mcp.WithString("repo", mcp.Description("Optional repository, e.g. maple-font or subframe7536/maple-font")),
-		mcp.WithArray("args", mcp.Required(), mcp.WithStringItems(), mcp.Description("gh CLI arguments, e.g. ['pr', 'list'] or ['run', 'view', '12345']")),
+		mcp.WithDescription("Run allowlisted gh CLI subcommands (issue, pr, run, workflow, release, repo view/list, api) on the host. "+
+			"For gh api, use {owner}/{repo} placeholders with the repo argument, -f/-F fields or the input argument for a JSON body, and --jq to keep output small; reading local files (-F key=@file, --input <file>) is not allowed."),
+		mcp.WithString("repo", mcp.Description("Optional repository, e.g. maple-font or subframe7536/maple-font. Passed as -R, or for gh api as the {owner}/{repo} placeholder value")),
+		mcp.WithArray("args", mcp.Required(), mcp.WithStringItems(), mcp.Description("gh CLI arguments, e.g. ['pr', 'list'], ['run', 'view', '12345'] or ['api', 'repos/{owner}/{repo}/pulls/1', '-X', 'PATCH', '-f', 'title=New title']")),
+		mcp.WithString("input", mcp.Description("Optional request body for gh api (sent as --input -), e.g. a JSON object")),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args := req.GetStringSlice("args", nil)
 		if err := validateGhArgs(args); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 		args = append([]string(nil), args...)
+		isAPI := args[0] == "api"
+		input := req.GetString("input", "")
+		if input != "" {
+			if !isAPI {
+				return mcp.NewToolResultError("input is only supported with gh api"), nil
+			}
+			if !hasInputFlag(args) {
+				args = append(args, "--input", "-")
+			}
+		}
+		var extraEnv []string
 		if repo := strings.TrimSpace(req.GetString("repo", "")); repo != "" {
 			fullName, _, err := resolveRepo(repo, cfg.Owner, cfg.AllowedRepos)
 			if err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
-			if !hasRepoFlag(args) {
+			switch {
+			case isAPI:
+				// gh api has no -R; GH_REPO fills the {owner}/{repo} placeholders.
+				extraEnv = append(extraEnv, "GH_REPO="+fullName)
+			case !hasRepoFlag(args):
 				args = append(args, "-R", fullName)
 			}
 		}
-		out, err := runCmd(ctx, "", nil, "", "gh", args...)
+		out, err := runCmd(ctx, "", extraEnv, input, "gh", args...)
 		if len(out) > maxGhOutput {
 			out = out[:maxGhOutput] + "\n... (truncated)"
 		}
@@ -224,6 +241,7 @@ var allowedGhSubcommands = map[string]bool{
 	"workflow": true,
 	"release":  true,
 	"repo":     true,
+	"api":      true,
 }
 
 func validateGhArgs(args []string) error {
@@ -232,12 +250,111 @@ func validateGhArgs(args []string) error {
 	}
 	sub := args[0]
 	if !allowedGhSubcommands[sub] {
-		return fmt.Errorf("subcommand %q is not allowed (allowed: issue, pr, run, workflow, release, repo)", sub)
+		return fmt.Errorf("subcommand %q is not allowed (allowed: issue, pr, run, workflow, release, repo, api)", sub)
 	}
 	if sub == "repo" && (len(args) < 2 || (args[1] != "view" && args[1] != "list")) {
 		return fmt.Errorf("gh repo only allows 'view' or 'list'")
 	}
+	if sub == "api" {
+		return validateGhAPIArgs(args[1:])
+	}
 	return nil
+}
+
+// ghAPIValueShorthands are gh api shorthand flags that take a value.
+var ghAPIValueShorthands = map[byte]bool{'F': true, 'f': true, 'H': true, 'X': true, 'q': true, 't': true, 'p': true}
+
+// validateGhAPIArgs rejects gh api arguments that read local files or target
+// another host: -F/--field key=@file, --input other than "-", and --hostname.
+func validateGhAPIArgs(args []string) error {
+	checkField := func(v string) error {
+		if _, value, ok := strings.Cut(v, "="); ok && strings.HasPrefix(value, "@") {
+			return fmt.Errorf("gh api: reading values from files (%q) is not allowed; pass the value inline or use -f", v)
+		}
+		return nil
+	}
+	checkInput := func(v string) error {
+		if v != "-" {
+			return fmt.Errorf("gh api: --input only accepts '-' (use the input argument for the request body)")
+		}
+		return nil
+	}
+	next := func(i int, flag string) (string, error) {
+		if i+1 >= len(args) {
+			return "", fmt.Errorf("gh api: %s needs a value", flag)
+		}
+		return args[i+1], nil
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			return nil
+		case a == "--hostname" || strings.HasPrefix(a, "--hostname="):
+			return fmt.Errorf("gh api: --hostname is not allowed")
+		case a == "--input":
+			v, err := next(i, a)
+			if err != nil {
+				return err
+			}
+			if err := checkInput(v); err != nil {
+				return err
+			}
+			i++
+		case strings.HasPrefix(a, "--input="):
+			if err := checkInput(strings.TrimPrefix(a, "--input=")); err != nil {
+				return err
+			}
+		case a == "--field":
+			v, err := next(i, a)
+			if err != nil {
+				return err
+			}
+			if err := checkField(v); err != nil {
+				return err
+			}
+			i++
+		case strings.HasPrefix(a, "--field="):
+			if err := checkField(strings.TrimPrefix(a, "--field=")); err != nil {
+				return err
+			}
+		case strings.HasPrefix(a, "--"):
+			// Other long flags; their values are not file references.
+		case len(a) > 1 && a[0] == '-':
+			// Shorthand flags, possibly combined (e.g. -iF key=@file).
+			for j := 1; j < len(a); j++ {
+				c := a[j]
+				if !ghAPIValueShorthands[c] {
+					continue
+				}
+				value := a[j+1:]
+				if value == "" {
+					v, err := next(i, "-"+string(c))
+					if err != nil {
+						return err
+					}
+					value = v
+					i++
+				}
+				if c == 'F' {
+					if err := checkField(value); err != nil {
+						return err
+					}
+				}
+				break
+			}
+		}
+	}
+	return nil
+}
+
+func hasInputFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--input" || strings.HasPrefix(a, "--input=") {
+			return true
+		}
+	}
+	return false
 }
 
 func hasRepoFlag(args []string) bool {
