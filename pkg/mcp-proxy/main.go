@@ -478,10 +478,8 @@ func Run(
 			},
 		}
 
-		redirectHost := parsedExternalURL.Host
-		if redirectHost == "" {
-			redirectHost = tlsHost
-		}
+		// autocert only serves certificates for tlsHost.
+		redirectHost := tlsHost
 		httpServer := &http.Server{
 			Addr:              listen,
 			ReadHeaderTimeout: 10 * time.Second,

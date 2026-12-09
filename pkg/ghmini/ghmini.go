@@ -118,7 +118,11 @@ func NewServer(ctx context.Context, cfg Config) (*server.MCPServer, error) {
 	if err := os.MkdirAll(cfg.CacheDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create repo cache dir: %w", err)
 	}
-	ghWorkDir := filepath.Join(cfg.CacheDir, ".gh-workdir")
+	absCacheDir, err := filepath.Abs(cfg.CacheDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve repo cache dir: %w", err)
+	}
+	ghWorkDir := filepath.Join(absCacheDir, ".gh-workdir")
 	if err := os.MkdirAll(ghWorkDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create gh work dir: %w", err)
 	}
@@ -192,7 +196,14 @@ func NewServer(ctx context.Context, cfg Config) (*server.MCPServer, error) {
 		if err := validateGhArgs(args); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		if err := validateGhAllowedRepos(args, cfg.Owner, cfg.AllowedRepos); err != nil {
+		var fullName string
+		if repo := strings.TrimSpace(req.GetString("repo", "")); repo != "" {
+			var err error
+			if fullName, _, err = resolveRepo(repo, cfg.Owner, cfg.AllowedRepos); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+		}
+		if err := validateGhAllowedRepos(args, cfg.Owner, cfg.AllowedRepos, fullName); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 		args = append([]string(nil), args...)
@@ -206,12 +217,9 @@ func NewServer(ctx context.Context, cfg Config) (*server.MCPServer, error) {
 				args = append(args, "--input", "-")
 			}
 		}
-		var extraEnv []string
-		if repo := strings.TrimSpace(req.GetString("repo", "")); repo != "" {
-			fullName, _, err := resolveRepo(repo, cfg.Owner, cfg.AllowedRepos)
-			if err != nil {
-				return mcp.NewToolResultError(err.Error()), nil
-			}
+		// Keep gh from discovering a git repository above the isolated work dir.
+		extraEnv := []string{"GIT_CEILING_DIRECTORIES=" + absCacheDir}
+		if fullName != "" {
 			switch {
 			case isAPI:
 				// gh api has no -R; GH_REPO fills the {owner}/{repo} placeholders.
@@ -311,118 +319,137 @@ func validateGhArgs(args []string) error {
 	return validateGhSubcommandArgs(sub, action, args[2:])
 }
 
-// releaseCreateBoolFlags are boolean flags accepted by `gh release create`,
-// used to distinguish flag values from extra positional file upload arguments.
-var releaseCreateBoolFlags = map[string]bool{
-	"-d": true, "--draft": true,
-	"-p": true, "--prerelease": true,
-	"--generate-notes": true, "--latest": true,
-	"--verify-tag": true, "--fail-on-no-commits": true,
-	"--notes-from-tag": true, "-h": true, "--help": true,
+// deniedGhLongFlags are long flags of non-api gh subcommands that read or
+// write local host files or target another host.
+var deniedGhLongFlags = map[string]string{
+	"--hostname":   "--hostname is not allowed",
+	"--body-file":  "--body-file is not allowed; pass content inline with --body",
+	"--notes-file": "--notes-file is not allowed; pass content inline with --notes",
+	"--recover":    "--recover is not allowed (it reads a local file)",
+	"--output":     "--output is not allowed",
+	"--dir":        "--dir is not allowed",
+}
+
+// releaseCreateValueFlags and releaseCreateValueShorthands are the flags of
+// `gh release create` that take a value. Every other flag is treated as
+// boolean, so an unknown flag can only over-count positional arguments
+// (fail closed) and never hide a local file upload argument.
+var releaseCreateValueFlags = map[string]bool{
+	"--discussion-category": true,
+	"--notes":               true,
+	"--notes-start-tag":     true,
+	"--target":              true,
+	"--title":               true,
+	"--repo":                true,
+}
+
+var releaseCreateValueShorthands = map[byte]bool{'n': true, 't': true, 'R': true}
+
+// shortFlagValue returns the value of shorthand flag a[j] that takes a value,
+// either the rest of the group (pflag also accepts "-X=value") or the next
+// argument, and how many extra arguments were consumed.
+func shortFlagValue(args []string, i, j int) (value string, consumed int, ok bool) {
+	if rest := args[i][j+1:]; rest != "" {
+		return strings.TrimPrefix(rest, "="), 0, true
+	}
+	if i+1 >= len(args) {
+		return "", 0, false
+	}
+	return args[i+1], 1, true
 }
 
 // validateGhSubcommandArgs rejects flags and arguments that read or write local
 // host files or target another host across non-api gh subcommands.
 func validateGhSubcommandArgs(sub, action string, args []string) error {
 	disallowF := sub == "issue" || sub == "pr" || sub == "release"
+	releaseCreate := sub == "release" && action == "create"
+	fail := func(format string, a ...any) error {
+		return fmt.Errorf("gh %s %s: "+format, append([]any{sub, action}, a...)...)
+	}
 	checkFieldFile := func(v string) error {
 		if _, value, ok := strings.Cut(v, "="); ok && strings.HasPrefix(value, "@") {
-			return fmt.Errorf("gh %s %s: reading values from files (%q) is not allowed", sub, action, v)
+			return fail("reading values from files (%q) is not allowed", v)
 		}
 		return nil
 	}
 
 	positional := 0
-	afterDoubleDash := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if afterDoubleDash {
-			positional++
-			continue
-		}
-		if a == "--" {
-			afterDoubleDash = true
-			continue
-		}
 		switch {
-		case a == "--hostname" || strings.HasPrefix(a, "--hostname="):
-			return fmt.Errorf("gh %s %s: --hostname is not allowed", sub, action)
-		case a == "--body-file" || strings.HasPrefix(a, "--body-file="):
-			return fmt.Errorf("gh %s %s: --body-file is not allowed; pass content inline with --body", sub, action)
-		case a == "--notes-file" || strings.HasPrefix(a, "--notes-file="):
-			return fmt.Errorf("gh %s %s: --notes-file is not allowed; pass content inline with --notes", sub, action)
-		case a == "--output" || strings.HasPrefix(a, "--output="):
-			return fmt.Errorf("gh %s %s: --output is not allowed", sub, action)
-		case a == "--dir" || strings.HasPrefix(a, "--dir="):
-			return fmt.Errorf("gh %s %s: --dir is not allowed", sub, action)
-		case sub == "workflow" && (a == "--field" || strings.HasPrefix(a, "--field=")):
-			val := strings.TrimPrefix(a, "--field=")
-			if a == "--field" {
+		case a == "--":
+			positional += len(args) - i - 1
+			i = len(args)
+		case strings.HasPrefix(a, "--"):
+			name, value, hasValue := strings.Cut(a, "=")
+			if msg, denied := deniedGhLongFlags[name]; denied {
+				return fail("%s", msg)
+			}
+			isField := sub == "workflow" && name == "--field"
+			if !isField && !(releaseCreate && releaseCreateValueFlags[name]) {
+				continue
+			}
+			if !hasValue {
 				if i+1 >= len(args) {
-					return fmt.Errorf("gh workflow %s: --field needs a value", action)
+					return fail("%s needs a value", name)
 				}
 				i++
-				val = args[i]
+				value = args[i]
 			}
-			if err := checkFieldFile(val); err != nil {
-				return err
-			}
-		case strings.HasPrefix(a, "--"):
-			if sub == "release" && action == "create" && !strings.Contains(a, "=") && !releaseCreateBoolFlags[a] {
-				i++
+			if isField {
+				if err := checkFieldFile(value); err != nil {
+					return err
+				}
 			}
 		case len(a) > 1 && a[0] == '-':
 			for j := 1; j < len(a); j++ {
 				c := a[j]
 				if c == 'O' || c == 'D' {
-					return fmt.Errorf("gh %s %s: -%c is not allowed", sub, action, c)
+					return fail("-%c is not allowed (pass values starting with '-' as --flag=value)", c)
 				}
-				if c == 'F' {
-					if disallowF {
-						return fmt.Errorf("gh %s %s: -F (reading from local files) is not allowed", sub, action)
-					}
-					if sub == "workflow" {
-						val := a[j+1:]
-						if val == "" {
-							if i+1 >= len(args) {
-								return fmt.Errorf("gh workflow %s: -F needs a value", action)
-							}
-							i++
-							val = args[i]
-						}
-						if err := checkFieldFile(val); err != nil {
-							return err
-						}
-						break
+				if c == 'F' && disallowF {
+					return fail("-F (reading from local files) is not allowed")
+				}
+				isField := sub == "workflow" && (c == 'F' || c == 'f')
+				if !isField && c != 'R' && !(releaseCreate && releaseCreateValueShorthands[c]) {
+					continue
+				}
+				value, consumed, ok := shortFlagValue(args, i, j)
+				if !ok {
+					return fail("-%c needs a value", c)
+				}
+				i += consumed
+				if isField && c == 'F' {
+					if err := checkFieldFile(value); err != nil {
+						return err
 					}
 				}
-			}
-			if sub == "release" && action == "create" && len(a) == 2 && !releaseCreateBoolFlags[a] {
-				i++
+				break
 			}
 		default:
 			positional++
 		}
 	}
-	if sub == "release" && action == "create" && positional > 1 {
+	if releaseCreate && positional > 1 {
 		return fmt.Errorf("gh release create: uploading local files as release assets is not allowed")
 	}
 	return nil
 }
 
-// validateGhAllowedRepos enforces cfg.AllowedRepos against repository
-// references passed directly inside args (-R/--repo, URLs, gh repo view
-// positional args, and explicit repos/<owner>/<repo> gh api endpoints).
-func validateGhAllowedRepos(args []string, defaultOwner string, allowlist map[string]struct{}) error {
+// validateGhAllowedRepos enforces allowlist against repository references in
+// args: -R/--repo (including grouped shorthands such as -cR), GitHub URLs,
+// gh repo view positional args, and gh api endpoints. ghRepo is the resolved
+// repo argument ("owner/name", may be empty) that fills gh api placeholders.
+func validateGhAllowedRepos(args []string, defaultOwner string, allowlist map[string]struct{}, ghRepo string) error {
 	if len(allowlist) == 0 || len(args) == 0 {
 		return nil
 	}
+	if args[0] == "api" {
+		return validateGhAPIAllowedRepos(args[1:], defaultOwner, allowlist, ghRepo)
+	}
 	validateRef := func(raw string) error {
 		ref := strings.TrimSpace(raw)
-		if ref == "" {
-			return nil
-		}
-		if strings.HasPrefix(ref, "http://") || strings.HasPrefix(ref, "https://") {
+		if isURL(ref) {
 			u, err := url.Parse(ref)
 			if err != nil {
 				return fmt.Errorf("invalid repository URL %q", raw)
@@ -437,23 +464,21 @@ func validateGhAllowedRepos(args []string, defaultOwner string, allowlist map[st
 		return err
 	}
 
-	sub := args[0]
 	for i := 1; i < len(args); i++ {
 		a := args[i]
-		if a == "--" {
+		switch {
+		case a == "--":
 			for _, rem := range args[i+1:] {
-				if strings.HasPrefix(rem, "http://") || strings.HasPrefix(rem, "https://") {
+				if isURL(rem) {
 					if err := validateRef(rem); err != nil {
 						return err
 					}
 				}
 			}
-			break
-		}
-		switch {
-		case a == "-R" || a == "--repo":
+			i = len(args)
+		case a == "--repo":
 			if i+1 >= len(args) {
-				return fmt.Errorf("%s needs a value", a)
+				return fmt.Errorf("--repo needs a value")
 			}
 			i++
 			if err := validateRef(args[i]); err != nil {
@@ -463,18 +488,28 @@ func validateGhAllowedRepos(args []string, defaultOwner string, allowlist map[st
 			if err := validateRef(strings.TrimPrefix(a, "--repo=")); err != nil {
 				return err
 			}
-		case strings.HasPrefix(a, "-R") && len(a) > 2:
-			if err := validateRef(strings.TrimPrefix(a, "-R")); err != nil {
+		case strings.HasPrefix(a, "--"):
+		case len(a) > 1 && a[0] == '-':
+			j := strings.IndexByte(a, 'R')
+			if j < 0 {
+				continue
+			}
+			value, consumed, ok := shortFlagValue(args, i, j)
+			if !ok {
+				return fmt.Errorf("-R needs a value")
+			}
+			i += consumed
+			if err := validateRef(value); err != nil {
 				return err
 			}
-		case strings.HasPrefix(a, "http://") || strings.HasPrefix(a, "https://"):
+		case isURL(a):
 			if err := validateRef(a); err != nil {
 				return err
 			}
 		}
 	}
 
-	if sub == "repo" && len(args) >= 3 && args[1] == "view" {
+	if args[0] == "repo" && len(args) >= 3 && args[1] == "view" {
 		for i := 2; i < len(args); i++ {
 			a := args[i]
 			if a == "--" {
@@ -497,49 +532,106 @@ func validateGhAllowedRepos(args []string, defaultOwner string, allowlist map[st
 			break
 		}
 	}
-
-	if sub == "api" {
-		for i := 1; i < len(args); i++ {
-			a := args[i]
-			if a == "--" {
-				if i+1 < len(args) {
-					if err := validateAPIEndpointRepo(args[i+1], defaultOwner, allowlist); err != nil {
-						return err
-					}
-				}
-				break
-			}
-			if strings.HasPrefix(a, "-") {
-				if !strings.Contains(a, "=") && len(a) == 2 && ghAPIValueShorthands[a[1]] {
-					i++
-				} else if a == "--field" || a == "--raw-field" || a == "--header" || a == "--method" || a == "--jq" || a == "--template" || a == "--preview" || a == "--input" || a == "--cache" {
-					i++
-				}
-				continue
-			}
-			if err := validateAPIEndpointRepo(a, defaultOwner, allowlist); err != nil {
-				return err
-			}
-			break
-		}
-	}
 	return nil
 }
 
-func validateAPIEndpointRepo(endpoint, defaultOwner string, allowlist map[string]struct{}) error {
-	clean := strings.TrimPrefix(endpoint, "/")
-	if !strings.HasPrefix(clean, "repos/") {
-		return nil
+func isURL(s string) bool {
+	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
+}
+
+// ghAPIBoolFlags and ghAPIValueFlags are the gh api long flags; ghAPIBoolShorthands
+// and ghAPIValueShorthands the shorthand ones. They are used to locate the
+// endpoint argument; unknown flags are rejected when ALLOWED_REPOS is set.
+var ghAPIBoolFlags = map[string]bool{
+	"--include": true, "--paginate": true, "--silent": true,
+	"--slurp": true, "--verbose": true, "--help": true,
+}
+
+var ghAPIValueFlags = map[string]bool{
+	"--cache": true, "--field": true, "--header": true, "--hostname": true,
+	"--input": true, "--jq": true, "--method": true, "--preview": true,
+	"--raw-field": true, "--template": true,
+}
+
+var ghAPIBoolShorthands = map[byte]bool{'i': true, 'h': true}
+
+// ghAPIEndpoint returns the endpoint argument of gh api args (without "api").
+func ghAPIEndpoint(args []string) (string, error) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			if i+1 < len(args) {
+				return args[i+1], nil
+			}
+			i = len(args)
+		case strings.HasPrefix(a, "--"):
+			name, _, hasValue := strings.Cut(a, "=")
+			switch {
+			case ghAPIBoolFlags[name]:
+			case ghAPIValueFlags[name]:
+				if !hasValue {
+					i++
+				}
+			default:
+				return "", fmt.Errorf("gh api: unknown flag %q is not allowed when ALLOWED_REPOS is set", name)
+			}
+		case len(a) > 1 && a[0] == '-':
+			for j := 1; j < len(a); j++ {
+				c := a[j]
+				if ghAPIValueShorthands[c] {
+					if j+1 == len(a) {
+						i++
+					}
+					break
+				}
+				if !ghAPIBoolShorthands[c] {
+					return "", fmt.Errorf("gh api: unknown flag -%c is not allowed when ALLOWED_REPOS is set", c)
+				}
+			}
+		default:
+			return a, nil
+		}
 	}
-	parts := strings.Split(clean, "/")
-	if len(parts) < 3 {
-		return nil
+	return "", fmt.Errorf("gh api: endpoint is required")
+}
+
+// validateGhAPIAllowedRepos only allows repos/<owner>/<repo>/... endpoints of
+// allowlisted repositories, so graphql, search, user/org endpoints, full URLs
+// and path tricks cannot reach other repositories.
+func validateGhAPIAllowedRepos(args []string, defaultOwner string, allowlist map[string]struct{}, ghRepo string) error {
+	endpoint, err := ghAPIEndpoint(args)
+	if err != nil {
+		return err
+	}
+	path, _, _ := strings.Cut(endpoint, "?")
+	path = strings.TrimPrefix(path, "/")
+	parts := strings.Split(path, "/")
+	if len(parts) < 3 || parts[0] != "repos" {
+		return fmt.Errorf("gh api: only repos/<owner>/<repo>/... endpoints are allowed when ALLOWED_REPOS is set (got %q)", endpoint)
+	}
+	if strings.ContainsAny(path, "%\\") {
+		return fmt.Errorf("gh api: encoded or escaped endpoint paths are not allowed when ALLOWED_REPOS is set")
+	}
+	for _, p := range parts {
+		if p == "." || p == ".." {
+			return fmt.Errorf("gh api: relative endpoint paths are not allowed when ALLOWED_REPOS is set")
+		}
 	}
 	owner, repo := parts[1], parts[2]
 	if owner == "{owner}" || repo == "{repo}" {
-		return nil
+		ghOwner, ghName, ok := strings.Cut(ghRepo, "/")
+		if !ok {
+			return fmt.Errorf("gh api: {owner}/{repo} placeholders require the repo argument when ALLOWED_REPOS is set")
+		}
+		if owner == "{owner}" {
+			owner = ghOwner
+		}
+		if repo == "{repo}" {
+			repo = ghName
+		}
 	}
-	_, _, err := resolveRepo(owner+"/"+repo, defaultOwner, allowlist)
+	_, _, err = resolveRepo(owner+"/"+repo, defaultOwner, allowlist)
 	return err
 }
 
@@ -641,7 +733,8 @@ func hasInputFlag(args []string) bool {
 
 func hasRepoFlag(args []string) bool {
 	for _, a := range args {
-		if a == "-R" || strings.HasPrefix(a, "-R") || a == "--repo" || strings.HasPrefix(a, "--repo=") {
+		if a == "--repo" || strings.HasPrefix(a, "--repo=") ||
+			(len(a) > 1 && a[0] == '-' && a[1] != '-' && strings.IndexByte(a, 'R') > 0) {
 			return true
 		}
 	}
@@ -681,10 +774,12 @@ func resolveRepo(input, defaultOwner string, allowlist map[string]struct{}) (ful
 	}
 	fullName, repoName = owner+"/"+name, name
 	if len(allowlist) > 0 {
-		if _, ok := allowlist[repoName]; !ok {
-			if _, okFull := allowlist[fullName]; !okFull {
-				return "", "", fmt.Errorf("repository %q is not in ALLOWED_REPOS", fullName)
-			}
+		_, okFull := allowlist[fullName]
+		// A bare "name" entry only matches repositories of GITHUB_OWNER.
+		_, okName := allowlist[repoName]
+		okName = okName && defaultOwner != "" && strings.EqualFold(owner, defaultOwner)
+		if !okFull && !okName {
+			return "", "", fmt.Errorf("repository %q is not in ALLOWED_REPOS", fullName)
 		}
 	}
 	return fullName, repoName, nil
@@ -694,49 +789,50 @@ func resolveRepo(input, defaultOwner string, allowlist map[string]struct{}) (ful
 // and gh child processes so proxy secrets (JWT_PRIVATE_KEY, AUTH_HMAC_SECRET,
 // OAuth client secrets, passwords, DB DSNs, etc.) never leak.
 var allowedChildEnv = map[string]bool{
-	"PATH":                  true,
-	"HOME":                  true,
-	"USER":                  true,
-	"LOGNAME":               true,
-	"TMPDIR":                true,
-	"TEMP":                  true,
-	"TMP":                   true,
-	"LANG":                  true,
-	"LC_ALL":                true,
-	"LC_CTYPE":              true,
-	"TERM":                  true,
-	"TZ":                    true,
-	"NO_COLOR":              true,
-	"CLICOLOR":              true,
-	"HTTP_PROXY":            true,
-	"HTTPS_PROXY":           true,
-	"NO_PROXY":              true,
-	"ALL_PROXY":             true,
-	"http_proxy":            true,
-	"https_proxy":           true,
-	"no_proxy":              true,
-	"all_proxy":             true,
-	"SSL_CERT_FILE":         true,
-	"SSL_CERT_DIR":          true,
-	"CURL_CA_BUNDLE":        true,
-	"SSH_AUTH_SOCK":         true,
-	"GITHUB_TOKEN":          true,
-	"GH_TOKEN":              true,
-	"GH_HOST":               true,
-	"GH_CONFIG_DIR":         true,
-	"GH_PROMPT_DISABLED":    true,
-	"GH_NO_UPDATE_NOTIFIER": true,
-	"GH_PAGER":              true,
-	"GH_FORCE_TTY":          true,
-	"GH_DEBUG":              true,
-	"PAGER":                 true,
-	"EDITOR":                true,
-	"VISUAL":                true,
-	"XDG_CONFIG_HOME":       true,
-	"XDG_CACHE_HOME":        true,
-	"XDG_DATA_HOME":         true,
-	"XDG_STATE_HOME":        true,
-	"XDG_RUNTIME_DIR":       true,
+	"PATH":                    true,
+	"HOME":                    true,
+	"USER":                    true,
+	"LOGNAME":                 true,
+	"TMPDIR":                  true,
+	"TEMP":                    true,
+	"TMP":                     true,
+	"LANG":                    true,
+	"LC_ALL":                  true,
+	"LC_CTYPE":                true,
+	"TERM":                    true,
+	"TZ":                      true,
+	"NO_COLOR":                true,
+	"CLICOLOR":                true,
+	"HTTP_PROXY":              true,
+	"HTTPS_PROXY":             true,
+	"NO_PROXY":                true,
+	"ALL_PROXY":               true,
+	"http_proxy":              true,
+	"https_proxy":             true,
+	"no_proxy":                true,
+	"all_proxy":               true,
+	"SSL_CERT_FILE":           true,
+	"SSL_CERT_DIR":            true,
+	"CURL_CA_BUNDLE":          true,
+	"SSH_AUTH_SOCK":           true,
+	"GITHUB_TOKEN":            true,
+	"GH_TOKEN":                true,
+	"GH_ENTERPRISE_TOKEN":     true,
+	"GITHUB_ENTERPRISE_TOKEN": true,
+	"GH_HOST":                 true,
+	"GH_CONFIG_DIR":           true,
+	"GH_PROMPT_DISABLED":      true,
+	"GH_NO_UPDATE_NOTIFIER":   true,
+	"GH_PAGER":                true,
+	"GH_FORCE_TTY":            true,
+	"PAGER":                   true,
+	"EDITOR":                  true,
+	"VISUAL":                  true,
+	"XDG_CONFIG_HOME":         true,
+	"XDG_CACHE_HOME":          true,
+	"XDG_DATA_HOME":           true,
+	"XDG_STATE_HOME":          true,
+	"XDG_RUNTIME_DIR":         true,
 }
 
 // childEnv returns only allowlisted host environment variables, plus extra.

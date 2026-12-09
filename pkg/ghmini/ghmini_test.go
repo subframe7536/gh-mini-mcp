@@ -432,9 +432,13 @@ func TestValidateGhSubcommandSecurity(t *testing.T) {
 	for _, ok := range [][]string{
 		{"issue", "create", "-t", "Bug", "-b", "Details"},
 		{"pr", "comment", "1", "--body", "LGTM"},
+		{"pr", "comment", "1", "--body=-Done"},
 		{"release", "create", "v1.0.0", "--title", "v1.0.0", "--notes", "Release notes"},
+		{"release", "create", "v1.0.0", "-t", "v1.0.0", "-n", "notes", "--target", "main"},
 		{"release", "create", "v1.0.0", "--generate-notes", "--draft"},
+		{"release", "create", "v1.0.0", "--latest=false", "-dp"},
 		{"workflow", "run", "ci.yml", "-f", "env=prod", "-F", "dry_run=true"},
+		{"workflow", "run", "ci.yml", "-Fdry_run=true", "--field", "x=1"},
 		{"run", "view", "12345", "--log-failed"},
 	} {
 		if err := validateGhArgs(ok); err != nil {
@@ -445,6 +449,8 @@ func TestValidateGhSubcommandSecurity(t *testing.T) {
 		{"issue", "create", "-t", "x", "-F", "/etc/passwd"},
 		{"issue", "comment", "1", "--body-file", "/var/lib/gh-mini-mcp/auth/private_key.pem"},
 		{"pr", "create", "--body-file=/etc/passwd"},
+		{"pr", "create", "--recover", "/etc/passwd"},
+		{"issue", "create", "--recover=/etc/passwd"},
 		{"pr", "checkout", "1"},
 		{"release", "download", "v1.0.0", "-D", "/tmp"},
 		{"release", "upload", "v1.0.0", "/etc/passwd"},
@@ -452,8 +458,12 @@ func TestValidateGhSubcommandSecurity(t *testing.T) {
 		{"release", "create", "v1.0.0", "--notes-file", "/etc/passwd"},
 		{"release", "create", "v1.0.0", "-F", "/etc/passwd"},
 		{"release", "create", "v1.0.0", "--", "/etc/passwd"},
+		{"release", "create", "v1.0.0", "--some-new-bool", "/etc/passwd"},
+		{"release", "create", "v1.0.0", "-d", "/etc/passwd"},
 		{"run", "download", "12345", "-D", "/tmp"},
 		{"workflow", "run", "ci.yml", "-F", "payload=@/etc/passwd"},
+		{"workflow", "run", "ci.yml", "-Fpayload=@/etc/passwd"},
+		{"workflow", "run", "ci.yml", "--field=payload=@/etc/passwd"},
 		{"issue", "list", "--hostname", "evil.example.com"},
 		{"pr", "view", "1", "-O", "/tmp/out"},
 	} {
@@ -464,29 +474,108 @@ func TestValidateGhSubcommandSecurity(t *testing.T) {
 }
 
 func TestValidateGhAllowedRepos(t *testing.T) {
-	allow := parseAllowlist("allowed-repo")
+	allow := parseAllowlist("allowed-repo,friend/shared")
 	for _, ok := range [][]string{
 		{"pr", "list", "-R", "me/allowed-repo"},
+		{"pr", "list", "-R", "friend/shared"},
+		{"pr", "view", "1", "-cR", "me/allowed-repo"},
 		{"pr", "view", "https://github.com/me/allowed-repo/pull/1"},
 		{"repo", "view", "me/allowed-repo"},
 		{"api", "repos/{owner}/{repo}/issues"},
 		{"api", "repos/me/allowed-repo/issues"},
+		{"api", "/repos/me/allowed-repo/pulls?state=open", "--jq", ".[].title"},
+		{"api", "-X", "PATCH", "-f", "title=x", "repos/{owner}/{repo}/pulls/1"},
+		{"api", "-iX", "GET", "repos/me/allowed-repo"},
+		{"api", "--paginate", "--method=GET", "repos/friend/shared/issues"},
 	} {
-		if err := validateGhAllowedRepos(ok, "me", allow); err != nil {
+		if err := validateGhAllowedRepos(ok, "me", allow, "me/allowed-repo"); err != nil {
 			t.Fatalf("expected %v to be allowed: %v", ok, err)
 		}
 	}
 	for _, bad := range [][]string{
 		{"pr", "list", "-R", "me/secret-repo"},
 		{"pr", "list", "-Rme/secret-repo"},
+		{"pr", "list", "-R=me/secret-repo"},
+		{"pr", "view", "1", "-cR", "other/secret-repo"},
+		{"pr", "view", "1", "-cRother/secret-repo"},
 		{"pr", "list", "--repo=other/secret-repo"},
+		{"pr", "list", "-R", "attacker/allowed-repo"},
 		{"pr", "view", "https://github.com/other/secret-repo/pull/1"},
 		{"repo", "view", "other/secret-repo"},
 		{"api", "repos/other/secret-repo/issues"},
+		{"api", "repos/{owner}/secret-repo/issues"},
+		{"api", "repos/other/{repo}/issues"},
+		{"api", "-iX", "GET", "repos/other/secret-repo"},
+		{"api", "-X", "GET", "--", "repos/other/secret-repo"},
+		{"api", "graphql", "-f", "query={viewer{login}}"},
+		{"api", "search/issues?q=repo:other/secret-repo"},
+		{"api", "user/repos"},
+		{"api", "https://api.github.com/repos/other/secret-repo"},
+		{"api", "repos/me/allowed-repo/../../other/secret-repo/issues"},
+		{"api", "repos/me/allowed-repo%2F..%2F..%2Fother"},
+		{"api", "--unknown-flag", "repos/other/secret-repo"},
+		{"api", "-z", "repos/other/secret-repo"},
 	} {
-		if err := validateGhAllowedRepos(bad, "me", allow); err == nil {
+		if err := validateGhAllowedRepos(bad, "me", allow, "me/allowed-repo"); err == nil {
 			t.Fatalf("expected %v to be rejected by ALLOWED_REPOS", bad)
 		}
+	}
+	if err := validateGhAllowedRepos([]string{"api", "repos/{owner}/{repo}"}, "me", allow, ""); err == nil {
+		t.Fatal("expected placeholders without the repo argument to be rejected")
+	}
+	if err := validateGhAllowedRepos([]string{"api", "graphql"}, "me", nil, ""); err != nil {
+		t.Fatalf("expected gh api to be unrestricted without ALLOWED_REPOS: %v", err)
+	}
+}
+
+func TestHasRepoFlag(t *testing.T) {
+	for _, args := range [][]string{{"-R", "x"}, {"-Rx"}, {"-cR", "x"}, {"--repo", "x"}, {"--repo=x"}} {
+		if !hasRepoFlag(args) {
+			t.Fatalf("expected repo flag in %v", args)
+		}
+	}
+	if hasRepoFlag([]string{"--body", "x", "-c"}) {
+		t.Fatal("unexpected repo flag")
+	}
+}
+
+func TestResolveRepoBareNameOnlyMatchesOwner(t *testing.T) {
+	allow := parseAllowlist("allowed-repo")
+	if _, _, err := resolveRepo("Me/allowed-repo", "me", allow); err != nil {
+		t.Fatalf("owner match should be case-insensitive: %v", err)
+	}
+	if _, _, err := resolveRepo("attacker/allowed-repo", "me", allow); err == nil {
+		t.Fatal("bare allowlist entry must not match another owner")
+	}
+	if _, _, err := resolveRepo("attacker/allowed-repo", "", allow); err == nil {
+		t.Fatal("bare allowlist entry must not match without GITHUB_OWNER")
+	}
+}
+
+func TestRepoCacheLockPrunedWhenIdle(t *testing.T) {
+	c := newRepoCache(t.TempDir(), time.Hour, nil)
+	unlock := c.lock("o/r")
+	done := make(chan struct{})
+	go func() {
+		u := c.lock("o/r")
+		u()
+		close(done)
+	}()
+	for {
+		c.mu.Lock()
+		refs := c.locks["o/r"].refs
+		c.mu.Unlock()
+		if refs == 2 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	unlock()
+	<-done
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.locks) != 0 {
+		t.Fatalf("expected idle locks to be pruned, got %d", len(c.locks))
 	}
 }
 

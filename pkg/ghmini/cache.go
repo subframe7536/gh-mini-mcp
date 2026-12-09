@@ -31,7 +31,14 @@ type repoCache struct {
 	allowFileProtocol bool
 
 	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	locks map[string]*repoLock
+}
+
+// repoLock serializes work on one clone. refs counts holders and waiters so
+// the entry is only dropped from repoCache.locks when nobody can still use it.
+type repoLock struct {
+	mu   sync.Mutex
+	refs int
 }
 
 func newRepoCache(dir string, ttl time.Duration, gitEnv []string) *repoCache {
@@ -42,7 +49,7 @@ func newRepoCache(dir string, ttl time.Duration, gitEnv []string) *repoCache {
 		remoteURL: func(fullName string) string {
 			return "https://github.com/" + fullName + ".git"
 		},
-		locks: make(map[string]*sync.Mutex),
+		locks: make(map[string]*repoLock),
 	}
 }
 
@@ -50,12 +57,20 @@ func (c *repoCache) lock(fullName string) func() {
 	c.mu.Lock()
 	l, ok := c.locks[fullName]
 	if !ok {
-		l = &sync.Mutex{}
+		l = &repoLock{}
 		c.locks[fullName] = l
 	}
+	l.refs++
 	c.mu.Unlock()
-	l.Lock()
-	return l.Unlock
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		c.mu.Lock()
+		if l.refs--; l.refs == 0 {
+			delete(c.locks, fullName)
+		}
+		c.mu.Unlock()
+	}
 }
 
 func (c *repoCache) repoDir(fullName string) string {
@@ -89,8 +104,7 @@ func touch(dir string) {
 	}
 }
 
-// evictExpired deletes cached clones whose last use is older than ttl and
-// prunes idle per-repository locks.
+// evictExpired deletes cached clones whose last use is older than ttl.
 func (c *repoCache) evictExpired(now time.Time) []string {
 	var removed []string
 	owners, _ := os.ReadDir(c.dir)
@@ -105,24 +119,12 @@ func (c *repoCache) evictExpired(now time.Time) []string {
 			}
 			fullName := o.Name() + "/" + r.Name()
 			unlock := c.lock(fullName)
-			evicted := false
 			if dir := c.repoDir(fullName); !c.isFresh(dir, now) {
 				if err := os.RemoveAll(dir); err == nil {
 					removed = append(removed, fullName)
-					evicted = true
 				}
 			}
 			unlock()
-			if evicted {
-				c.mu.Lock()
-				if l, ok := c.locks[fullName]; ok && l.TryLock() {
-					if !c.isFresh(c.repoDir(fullName), now) {
-						delete(c.locks, fullName)
-					}
-					l.Unlock()
-				}
-				c.mu.Unlock()
-			}
 		}
 		_ = os.Remove(filepath.Join(c.dir, o.Name())) // only succeeds when empty
 	}

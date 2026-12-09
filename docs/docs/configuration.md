@@ -213,4 +213,6 @@ Set `REFRESH_TOKEN_GRACE_PERIOD=30s` or pass `--refresh-token-grace-period 30s`.
 | `--http-streaming-only`         | `HTTP_STREAMING_ONLY`         | `false`     | Reject SSE (GET) requests and keep the backend operating in HTTP streaming-only mode                  |
 | `--trusted-proxies`             | `TRUSTED_PROXIES`             | -           | Comma-separated list of trusted proxies (IP addresses or CIDR ranges)                                 |
 
+Password login (`POST /.auth/login`) and dynamic client registration (`/.idp/register`) are rate limited to 20 requests per minute per client IP. Behind a reverse proxy, set `TRUSTED_PROXIES` to the proxy's addresses so the real client IP is taken from `X-Forwarded-For`; otherwise all clients share the proxy's IP and therefore one rate-limit bucket.
+
 For practical configuration examples including environment variables, Docker Compose, and Kubernetes deployments, see the [Configuration Examples](./examples.md) page.

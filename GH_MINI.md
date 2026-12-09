@@ -67,7 +67,11 @@ Keeps one blobless clone per repository in `REPO_CACHE_DIR`. Each call clones on
 
 Runs `gh` via `exec` (no shell). Allowed subcommands: `issue`, `pr`, `run`, `workflow`, `release`, `api`, and `repo view` / `repo list` only. Output above 32 KB is truncated (use `--jq` to keep `gh api` output small).
 
-`gh api` gives full REST/GraphQL access with the host's token, with guards against reading local files or switching hosts: `-F/--field key=@file` is rejected (use `-f`, an inline `-F` value, or the `input` argument), `--input` only accepts `-` (fed from `input`), and `--hostname` is rejected. `gh api` has no `-R`, so the `repo` argument is passed as `GH_REPO` and fills the `{owner}`/`{repo}` placeholders. `ALLOWED_REPOS` only checks the `repo` argument and cannot restrict endpoints named inside `gh api` paths.
+Non-api subcommands are limited to actions that do not touch local files (no `release download`/`upload`, `run download`, `pr checkout`), and flags that read or write local files or switch hosts are rejected: `--body-file`, `--notes-file`, `-F` (issue/pr/release), `--recover`, `--output`/`-O`, `--dir`/`-D`, `--hostname`, and extra file arguments to `release create`. Pass flag values that start with `-` as `--flag=value`.
+
+`gh api` gives full REST/GraphQL access with the host's token, with guards against reading local files or switching hosts: `-F/--field key=@file` is rejected (use `-f`, an inline `-F` value, or the `input` argument), `--input` only accepts `-` (fed from `input`), and `--hostname` is rejected. `gh api` has no `-R`, so the `repo` argument is passed as `GH_REPO` and fills the `{owner}`/`{repo}` placeholders.
+
+When `ALLOWED_REPOS` is set, every repository reference is checked: the `repo` argument, `-R`/`--repo`, GitHub URLs, `repo view` arguments, and the `gh api` endpoint. `gh api` is then limited to `repos/<owner>/<repo>/...` endpoints of allowed repositories (placeholders are resolved from `repo`); `graphql`, `search/...`, user/org endpoints and full URLs are rejected.
 
 | Argument | Type | Description |
 | :--- | :--- | :--- |
@@ -91,13 +95,13 @@ Examples:
 | Variable | Description |
 | :--- | :--- |
 | `GITHUB_OWNER` | Default owner for `repo` without `owner/` |
-| `ALLOWED_REPOS` | Optional comma-separated allowlist (`name` or `owner/name`) for `apply_patch` and `gh_cli`'s `repo` argument |
+| `ALLOWED_REPOS` | Optional comma-separated allowlist for `apply_patch` and `gh_cli`. `owner/name` entries match exactly; bare `name` entries only match repositories of `GITHUB_OWNER` |
 | `GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL` | Commit identity (default: `GITHUB_OWNER` / `<name>@users.noreply.github.com`) |
 | `REPO_CACHE_DIR` | Clone cache (default: `<user cache dir>/gh-mini-mcp`) |
 | `REPO_CACHE_TTL` | Keep unused clones this long (Go duration, default `4h`) |
 | `REPO_CACHE_CHECK_INTERVAL` | How often expired clones are looked for and deleted (Go duration, default `1h`) |
 
-Proxy secrets (`GITHUB_CLIENT_SECRET`, `PASSWORD`, `AUTH_HMAC_SECRET`, …) are removed from the environment of `git`/`gh` child processes.
+`git`/`gh` child processes only receive an allowlist of host environment variables (`PATH`, `HOME`, locale, proxy and CA settings, `GH_*`/`GITHUB_TOKEN`, XDG dirs, …), so proxy secrets (`JWT_PRIVATE_KEY`, `GITHUB_CLIENT_SECRET`, `PASSWORD`, `AUTH_HMAC_SECRET`, …) never reach them.
 
 The server identifies itself as `gh-mini-mcp`, title **GH Mini**, with an inline 32×32 PNG GitHub mark (data URI) as icon, so clients need no external fetch.
 
