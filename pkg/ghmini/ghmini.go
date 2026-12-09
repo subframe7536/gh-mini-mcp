@@ -9,7 +9,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -45,8 +44,6 @@ var Version = "0.5.0"
 type Config struct {
 	// Owner is the default owner for repo arguments without "owner/".
 	Owner string
-	// AllowedRepos optionally restricts repositories ("name" or "owner/name").
-	AllowedRepos map[string]struct{}
 	// AuthorName and AuthorEmail are used for apply_patch commits.
 	AuthorName  string
 	AuthorEmail string
@@ -57,12 +54,11 @@ type Config struct {
 	CacheCheckInterval time.Duration
 }
 
-// ConfigFromEnv reads GITHUB_OWNER, ALLOWED_REPOS, GIT_AUTHOR_NAME,
-// GIT_AUTHOR_EMAIL, REPO_CACHE_DIR, REPO_CACHE_TTL and REPO_CACHE_CHECK_INTERVAL.
+// ConfigFromEnv reads GITHUB_OWNER, GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL,
+// REPO_CACHE_DIR, REPO_CACHE_TTL and REPO_CACHE_CHECK_INTERVAL.
 func ConfigFromEnv() (Config, error) {
 	cfg := Config{
 		Owner:              os.Getenv("GITHUB_OWNER"),
-		AllowedRepos:       parseAllowlist(os.Getenv("ALLOWED_REPOS")),
 		AuthorName:         os.Getenv("GIT_AUTHOR_NAME"),
 		AuthorEmail:        os.Getenv("GIT_AUTHOR_EMAIL"),
 		CacheDir:           os.Getenv("REPO_CACHE_DIR"),
@@ -175,7 +171,7 @@ func NewServer(ctx context.Context, cfg Config) (*server.MCPServer, error) {
 		if in.CreateBranch && strings.TrimSpace(in.Branch) == "" {
 			return mcp.NewToolResultError("branch is required when create_branch is true"), nil
 		}
-		fullName, _, err := resolveRepo(in.Repo, cfg.Owner, cfg.AllowedRepos)
+		fullName, _, err := resolveRepo(in.Repo, cfg.Owner)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
@@ -199,12 +195,9 @@ func NewServer(ctx context.Context, cfg Config) (*server.MCPServer, error) {
 		var fullName string
 		if repo := strings.TrimSpace(req.GetString("repo", "")); repo != "" {
 			var err error
-			if fullName, _, err = resolveRepo(repo, cfg.Owner, cfg.AllowedRepos); err != nil {
+			if fullName, _, err = resolveRepo(repo, cfg.Owner); err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
-		}
-		if err := validateGhAllowedRepos(args, cfg.Owner, cfg.AllowedRepos, fullName); err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
 		}
 		args = append([]string(nil), args...)
 		isAPI := args[0] == "api"
@@ -436,205 +429,6 @@ func validateGhSubcommandArgs(sub, action string, args []string) error {
 	return nil
 }
 
-// validateGhAllowedRepos enforces allowlist against repository references in
-// args: -R/--repo (including grouped shorthands such as -cR), GitHub URLs,
-// gh repo view positional args, and gh api endpoints. ghRepo is the resolved
-// repo argument ("owner/name", may be empty) that fills gh api placeholders.
-func validateGhAllowedRepos(args []string, defaultOwner string, allowlist map[string]struct{}, ghRepo string) error {
-	if len(allowlist) == 0 || len(args) == 0 {
-		return nil
-	}
-	if args[0] == "api" {
-		return validateGhAPIAllowedRepos(args[1:], defaultOwner, allowlist, ghRepo)
-	}
-	validateRef := func(raw string) error {
-		ref := strings.TrimSpace(raw)
-		if isURL(ref) {
-			u, err := url.Parse(ref)
-			if err != nil {
-				return fmt.Errorf("invalid repository URL %q", raw)
-			}
-			parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-			if len(parts) < 2 {
-				return fmt.Errorf("URL %q is not allowed when ALLOWED_REPOS is set", raw)
-			}
-			ref = parts[0] + "/" + parts[1]
-		}
-		_, _, err := resolveRepo(ref, defaultOwner, allowlist)
-		return err
-	}
-
-	for i := 1; i < len(args); i++ {
-		a := args[i]
-		switch {
-		case a == "--":
-			for _, rem := range args[i+1:] {
-				if isURL(rem) {
-					if err := validateRef(rem); err != nil {
-						return err
-					}
-				}
-			}
-			i = len(args)
-		case a == "--repo":
-			if i+1 >= len(args) {
-				return fmt.Errorf("--repo needs a value")
-			}
-			i++
-			if err := validateRef(args[i]); err != nil {
-				return err
-			}
-		case strings.HasPrefix(a, "--repo="):
-			if err := validateRef(strings.TrimPrefix(a, "--repo=")); err != nil {
-				return err
-			}
-		case strings.HasPrefix(a, "--"):
-		case len(a) > 1 && a[0] == '-':
-			j := strings.IndexByte(a, 'R')
-			if j < 0 {
-				continue
-			}
-			value, consumed, ok := shortFlagValue(args, i, j)
-			if !ok {
-				return fmt.Errorf("-R needs a value")
-			}
-			i += consumed
-			if err := validateRef(value); err != nil {
-				return err
-			}
-		case isURL(a):
-			if err := validateRef(a); err != nil {
-				return err
-			}
-		}
-	}
-
-	if args[0] == "repo" && len(args) >= 3 && args[1] == "view" {
-		for i := 2; i < len(args); i++ {
-			a := args[i]
-			if a == "--" {
-				if i+1 < len(args) {
-					if err := validateRef(args[i+1]); err != nil {
-						return err
-					}
-				}
-				break
-			}
-			if strings.HasPrefix(a, "-") {
-				if !strings.Contains(a, "=") && (a == "-b" || a == "--branch" || a == "-q" || a == "--jq" || a == "-t" || a == "--template" || a == "--json") {
-					i++
-				}
-				continue
-			}
-			if err := validateRef(a); err != nil {
-				return err
-			}
-			break
-		}
-	}
-	return nil
-}
-
-func isURL(s string) bool {
-	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
-}
-
-// ghAPIBoolFlags and ghAPIValueFlags are the gh api long flags; ghAPIBoolShorthands
-// and ghAPIValueShorthands the shorthand ones. They are used to locate the
-// endpoint argument; unknown flags are rejected when ALLOWED_REPOS is set.
-var ghAPIBoolFlags = map[string]bool{
-	"--include": true, "--paginate": true, "--silent": true,
-	"--slurp": true, "--verbose": true, "--help": true,
-}
-
-var ghAPIValueFlags = map[string]bool{
-	"--cache": true, "--field": true, "--header": true, "--hostname": true,
-	"--input": true, "--jq": true, "--method": true, "--preview": true,
-	"--raw-field": true, "--template": true,
-}
-
-var ghAPIBoolShorthands = map[byte]bool{'i': true, 'h': true}
-
-// ghAPIEndpoint returns the endpoint argument of gh api args (without "api").
-func ghAPIEndpoint(args []string) (string, error) {
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		switch {
-		case a == "--":
-			if i+1 < len(args) {
-				return args[i+1], nil
-			}
-			i = len(args)
-		case strings.HasPrefix(a, "--"):
-			name, _, hasValue := strings.Cut(a, "=")
-			switch {
-			case ghAPIBoolFlags[name]:
-			case ghAPIValueFlags[name]:
-				if !hasValue {
-					i++
-				}
-			default:
-				return "", fmt.Errorf("gh api: unknown flag %q is not allowed when ALLOWED_REPOS is set", name)
-			}
-		case len(a) > 1 && a[0] == '-':
-			for j := 1; j < len(a); j++ {
-				c := a[j]
-				if ghAPIValueShorthands[c] {
-					if j+1 == len(a) {
-						i++
-					}
-					break
-				}
-				if !ghAPIBoolShorthands[c] {
-					return "", fmt.Errorf("gh api: unknown flag -%c is not allowed when ALLOWED_REPOS is set", c)
-				}
-			}
-		default:
-			return a, nil
-		}
-	}
-	return "", fmt.Errorf("gh api: endpoint is required")
-}
-
-// validateGhAPIAllowedRepos only allows repos/<owner>/<repo>/... endpoints of
-// allowlisted repositories, so graphql, search, user/org endpoints, full URLs
-// and path tricks cannot reach other repositories.
-func validateGhAPIAllowedRepos(args []string, defaultOwner string, allowlist map[string]struct{}, ghRepo string) error {
-	endpoint, err := ghAPIEndpoint(args)
-	if err != nil {
-		return err
-	}
-	path, _, _ := strings.Cut(endpoint, "?")
-	path = strings.TrimPrefix(path, "/")
-	parts := strings.Split(path, "/")
-	if len(parts) < 3 || parts[0] != "repos" {
-		return fmt.Errorf("gh api: only repos/<owner>/<repo>/... endpoints are allowed when ALLOWED_REPOS is set (got %q)", endpoint)
-	}
-	if strings.ContainsAny(path, "%\\") {
-		return fmt.Errorf("gh api: encoded or escaped endpoint paths are not allowed when ALLOWED_REPOS is set")
-	}
-	for _, p := range parts {
-		if p == "." || p == ".." {
-			return fmt.Errorf("gh api: relative endpoint paths are not allowed when ALLOWED_REPOS is set")
-		}
-	}
-	owner, repo := parts[1], parts[2]
-	if owner == "{owner}" || repo == "{repo}" {
-		ghOwner, ghName, ok := strings.Cut(ghRepo, "/")
-		if !ok {
-			return fmt.Errorf("gh api: {owner}/{repo} placeholders require the repo argument when ALLOWED_REPOS is set")
-		}
-		if owner == "{owner}" {
-			owner = ghOwner
-		}
-		if repo == "{repo}" {
-			repo = ghName
-		}
-	}
-	_, _, err = resolveRepo(owner+"/"+repo, defaultOwner, allowlist)
-	return err
-}
-
 // ghAPIValueShorthands are gh api shorthand flags that take a value.
 var ghAPIValueShorthands = map[byte]bool{'F': true, 'f': true, 'H': true, 'X': true, 'q': true, 't': true, 'p': true}
 
@@ -743,22 +537,12 @@ func hasRepoFlag(args []string) bool {
 
 var namePartRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
-func parseAllowlist(raw string) map[string]struct{} {
-	set := make(map[string]struct{})
-	for _, item := range strings.Split(raw, ",") {
-		if item = strings.TrimSpace(item); item != "" {
-			set[item] = struct{}{}
-		}
-	}
-	return set
-}
-
 func validNamePart(s string) bool {
 	return namePartRe.MatchString(s) && s != "." && s != ".."
 }
 
 // resolveRepo turns "name" or "owner/name" into a validated "owner/name".
-func resolveRepo(input, defaultOwner string, allowlist map[string]struct{}) (fullName, repoName string, err error) {
+func resolveRepo(input, defaultOwner string) (fullName, repoName string, err error) {
 	input = strings.TrimSuffix(strings.TrimSpace(input), ".git")
 	if input == "" {
 		return "", "", fmt.Errorf("repo is required")
@@ -773,15 +557,6 @@ func resolveRepo(input, defaultOwner string, allowlist map[string]struct{}) (ful
 		return "", "", fmt.Errorf("invalid repository %q", input)
 	}
 	fullName, repoName = owner+"/"+name, name
-	if len(allowlist) > 0 {
-		_, okFull := allowlist[fullName]
-		// A bare "name" entry only matches repositories of GITHUB_OWNER.
-		_, okName := allowlist[repoName]
-		okName = okName && defaultOwner != "" && strings.EqualFold(owner, defaultOwner)
-		if !okFull && !okName {
-			return "", "", fmt.Errorf("repository %q is not in ALLOWED_REPOS", fullName)
-		}
-	}
 	return fullName, repoName, nil
 }
 

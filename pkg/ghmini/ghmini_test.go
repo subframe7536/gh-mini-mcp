@@ -14,19 +14,15 @@ import (
 )
 
 func TestResolveRepo(t *testing.T) {
-	allow := parseAllowlist("maple-font")
-	full, name, err := resolveRepo("maple-font", "subframe7536", allow)
+	full, name, err := resolveRepo("maple-font", "subframe7536")
 	if err != nil || full != "subframe7536/maple-font" || name != "maple-font" {
 		t.Fatalf("unexpected resolveRepo: %s %s %v", full, name, err)
 	}
-	if full, _, err := resolveRepo("subframe7536/maple-font.git", "", nil); err != nil || full != "subframe7536/maple-font" {
+	if full, _, err := resolveRepo("subframe7536/maple-font.git", ""); err != nil || full != "subframe7536/maple-font" {
 		t.Fatalf("unexpected owner/name resolve: %s %v", full, err)
 	}
-	if _, _, err := resolveRepo("other", "subframe7536", allow); err == nil {
-		t.Fatal("expected allowlist error")
-	}
 	for _, bad := range []string{"../etc", "a/b/c", "owner/..", "x y", "name"} {
-		if _, _, err := resolveRepo(bad, "", nil); err == nil {
+		if _, _, err := resolveRepo(bad, ""); err == nil {
 			t.Fatalf("expected error for %q", bad)
 		}
 	}
@@ -473,61 +469,6 @@ func TestValidateGhSubcommandSecurity(t *testing.T) {
 	}
 }
 
-func TestValidateGhAllowedRepos(t *testing.T) {
-	allow := parseAllowlist("allowed-repo,friend/shared")
-	for _, ok := range [][]string{
-		{"pr", "list", "-R", "me/allowed-repo"},
-		{"pr", "list", "-R", "friend/shared"},
-		{"pr", "view", "1", "-cR", "me/allowed-repo"},
-		{"pr", "view", "https://github.com/me/allowed-repo/pull/1"},
-		{"repo", "view", "me/allowed-repo"},
-		{"api", "repos/{owner}/{repo}/issues"},
-		{"api", "repos/me/allowed-repo/issues"},
-		{"api", "/repos/me/allowed-repo/pulls?state=open", "--jq", ".[].title"},
-		{"api", "-X", "PATCH", "-f", "title=x", "repos/{owner}/{repo}/pulls/1"},
-		{"api", "-iX", "GET", "repos/me/allowed-repo"},
-		{"api", "--paginate", "--method=GET", "repos/friend/shared/issues"},
-	} {
-		if err := validateGhAllowedRepos(ok, "me", allow, "me/allowed-repo"); err != nil {
-			t.Fatalf("expected %v to be allowed: %v", ok, err)
-		}
-	}
-	for _, bad := range [][]string{
-		{"pr", "list", "-R", "me/secret-repo"},
-		{"pr", "list", "-Rme/secret-repo"},
-		{"pr", "list", "-R=me/secret-repo"},
-		{"pr", "view", "1", "-cR", "other/secret-repo"},
-		{"pr", "view", "1", "-cRother/secret-repo"},
-		{"pr", "list", "--repo=other/secret-repo"},
-		{"pr", "list", "-R", "attacker/allowed-repo"},
-		{"pr", "view", "https://github.com/other/secret-repo/pull/1"},
-		{"repo", "view", "other/secret-repo"},
-		{"api", "repos/other/secret-repo/issues"},
-		{"api", "repos/{owner}/secret-repo/issues"},
-		{"api", "repos/other/{repo}/issues"},
-		{"api", "-iX", "GET", "repos/other/secret-repo"},
-		{"api", "-X", "GET", "--", "repos/other/secret-repo"},
-		{"api", "graphql", "-f", "query={viewer{login}}"},
-		{"api", "search/issues?q=repo:other/secret-repo"},
-		{"api", "user/repos"},
-		{"api", "https://api.github.com/repos/other/secret-repo"},
-		{"api", "repos/me/allowed-repo/../../other/secret-repo/issues"},
-		{"api", "repos/me/allowed-repo%2F..%2F..%2Fother"},
-		{"api", "--unknown-flag", "repos/other/secret-repo"},
-		{"api", "-z", "repos/other/secret-repo"},
-	} {
-		if err := validateGhAllowedRepos(bad, "me", allow, "me/allowed-repo"); err == nil {
-			t.Fatalf("expected %v to be rejected by ALLOWED_REPOS", bad)
-		}
-	}
-	if err := validateGhAllowedRepos([]string{"api", "repos/{owner}/{repo}"}, "me", allow, ""); err == nil {
-		t.Fatal("expected placeholders without the repo argument to be rejected")
-	}
-	if err := validateGhAllowedRepos([]string{"api", "graphql"}, "me", nil, ""); err != nil {
-		t.Fatalf("expected gh api to be unrestricted without ALLOWED_REPOS: %v", err)
-	}
-}
-
 func TestHasRepoFlag(t *testing.T) {
 	for _, args := range [][]string{{"-R", "x"}, {"-Rx"}, {"-cR", "x"}, {"--repo", "x"}, {"--repo=x"}} {
 		if !hasRepoFlag(args) {
@@ -536,19 +477,6 @@ func TestHasRepoFlag(t *testing.T) {
 	}
 	if hasRepoFlag([]string{"--body", "x", "-c"}) {
 		t.Fatal("unexpected repo flag")
-	}
-}
-
-func TestResolveRepoBareNameOnlyMatchesOwner(t *testing.T) {
-	allow := parseAllowlist("allowed-repo")
-	if _, _, err := resolveRepo("Me/allowed-repo", "me", allow); err != nil {
-		t.Fatalf("owner match should be case-insensitive: %v", err)
-	}
-	if _, _, err := resolveRepo("attacker/allowed-repo", "me", allow); err == nil {
-		t.Fatal("bare allowlist entry must not match another owner")
-	}
-	if _, _, err := resolveRepo("attacker/allowed-repo", "", allow); err == nil {
-		t.Fatal("bare allowlist entry must not match without GITHUB_OWNER")
 	}
 }
 

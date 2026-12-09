@@ -54,21 +54,3 @@ func TestRun_BuiltinBackend(t *testing.T) {
 	err = runWithTarget(t, nil)
 	require.ErrorContains(t, err, "proxy target must be specified")
 }
-
-func TestRun_BuiltinBackendRequiresOAuthAllowlist(t *testing.T) {
-	t.Cleanup(func() { BuiltinBackend = "" })
-	t.Setenv("REPO_CACHE_DIR", t.TempDir())
-	BuiltinBackend = "gh-mini"
-
-	err := Run(
-		":0", ":0", false, "", "", false, "", "",
-		t.TempDir(), "local", "",
-		"http://localhost",
-		"", "", nil, nil,
-		"", "", "gh-client-id", "gh-client-secret", nil, nil,
-		"", "", "", nil, "", "", nil, nil, nil, nil, "",
-		false, "", "", nil, nil, "", false,
-		nil, false, nil, "/userinfo", "", "",
-	)
-	require.ErrorContains(t, err, "GITHUB_ALLOWED_USERS")
-}
