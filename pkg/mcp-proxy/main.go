@@ -117,7 +117,7 @@ func Run(
 		return fmt.Errorf("tlsHost requires automatic TLS; remove noAutoTLS or provide certificate files instead")
 	}
 
-	if err := os.MkdirAll(dataPath, os.ModePerm); err != nil {
+	if err := os.MkdirAll(dataPath, 0o700); err != nil {
 		return fmt.Errorf("failed to create data directory: %w", err)
 	}
 
@@ -257,6 +257,9 @@ func Run(
 
 	// Add Google provider if configured
 	if googleClientID != "" && googleClientSecret != "" {
+		if BuiltinBackend != "" && len(googleAllowedUsers) == 0 && len(googleAllowedWorkspaces) == 0 {
+			return fmt.Errorf("builtin backend %q with Google OAuth requires GOOGLE_ALLOWED_USERS or GOOGLE_ALLOWED_WORKSPACES", BuiltinBackend)
+		}
 		googleProvider, err := auth.NewGoogleProvider(externalURL, googleClientID, googleClientSecret, googleAllowedUsers, googleAllowedWorkspaces)
 		if err != nil {
 			return fmt.Errorf("failed to create Google provider: %w", err)
@@ -266,6 +269,9 @@ func Run(
 
 	// Add GitHub provider if configured
 	if githubClientID != "" && githubClientSecret != "" {
+		if BuiltinBackend != "" && len(githubAllowedUsers) == 0 && len(githubAllowedOrgs) == 0 {
+			return fmt.Errorf("builtin backend %q with GitHub OAuth requires GITHUB_ALLOWED_USERS or GITHUB_ALLOWED_ORGS", BuiltinBackend)
+		}
 		githubProvider, err := auth.NewGithubProvider(githubURL, githubAPIURL, githubClientID, githubClientSecret, externalURL, githubAllowedUsers, githubAllowedOrgs)
 		if err != nil {
 			return fmt.Errorf("failed to create GitHub provider: %w", err)
@@ -275,6 +281,13 @@ func Run(
 
 	// Add OIDC provider if configured
 	if oidcConfigurationURL != "" && oidcClientID != "" && oidcClientSecret != "" {
+		if BuiltinBackend != "" &&
+			len(oidcAllowedUsers) == 0 &&
+			len(oidcAllowedUsersGlob) == 0 &&
+			len(oidcAllowedAttributes) == 0 &&
+			len(oidcAllowedAttributesGlob) == 0 {
+			return fmt.Errorf("builtin backend %q with OIDC requires at least one OIDC_ALLOWED_* restriction", BuiltinBackend)
+		}
 		oidcProvider, err := auth.NewOIDCProvider(
 			oidcConfigurationURL,
 			oidcScopes,
@@ -389,21 +402,22 @@ func Run(
 		}
 
 		logger.Info("Starting server with provided TLS certificate")
+		redirectHost := parsedExternalURL.Host
 		httpServer := &http.Server{
-			Addr: listen,
+			Addr:              listen,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       120 * time.Second,
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				host := r.Host
-				if host == "" {
-					host = r.URL.Host
-				}
-				target := "https://" + host + r.RequestURI
+				target := "https://" + redirectHost + r.URL.RequestURI()
 				http.Redirect(w, r, target, http.StatusMovedPermanently)
 			}),
 		}
 		httpsServer := &http.Server{
-			Addr:      tlsListen,
-			Handler:   router,
-			TLSConfig: &tls.Config{GetCertificate: certReloader.GetCertificate},
+			Addr:              tlsListen,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       120 * time.Second,
+			Handler:           router,
+			TLSConfig:         &tls.Config{GetCertificate: certReloader.GetCertificate},
 		}
 		wg.Add(1)
 		go func() {
@@ -464,21 +478,25 @@ func Run(
 			},
 		}
 
+		redirectHost := parsedExternalURL.Host
+		if redirectHost == "" {
+			redirectHost = tlsHost
+		}
 		httpServer := &http.Server{
-			Addr: listen,
+			Addr:              listen,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       120 * time.Second,
 			Handler: m.HTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				host := r.Host
-				if host == "" {
-					host = r.URL.Host
-				}
-				target := "https://" + host + r.RequestURI
+				target := "https://" + redirectHost + r.URL.RequestURI()
 				http.Redirect(w, r, target, http.StatusMovedPermanently)
 			})),
 		}
 		httpsServer := &http.Server{
-			Addr:      tlsListen,
-			Handler:   router,
-			TLSConfig: m.TLSConfig(),
+			Addr:              tlsListen,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       120 * time.Second,
+			Handler:           router,
+			TLSConfig:         m.TLSConfig(),
 		}
 		wg.Add(1)
 		go func() {
@@ -523,8 +541,10 @@ func Run(
 		}()
 	} else {
 		httpServer := &http.Server{
-			Addr:    listen,
-			Handler: router,
+			Addr:              listen,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       120 * time.Second,
+			Handler:           router,
 		}
 		wg.Add(1)
 		go func() {

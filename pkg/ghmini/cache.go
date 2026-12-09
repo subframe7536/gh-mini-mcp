@@ -24,10 +24,11 @@ type applyPatchInput struct {
 // across apply_patch calls. Clones unused for longer than ttl are deleted.
 // Git authenticates with the host's gh session via "gh auth git-credential".
 type repoCache struct {
-	dir       string
-	ttl       time.Duration
-	gitEnv    []string
-	remoteURL func(fullName string) string
+	dir               string
+	ttl               time.Duration
+	gitEnv            []string
+	remoteURL         func(fullName string) string
+	allowFileProtocol bool
 
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
@@ -62,10 +63,16 @@ func (c *repoCache) repoDir(fullName string) string {
 }
 
 func (c *repoCache) git(ctx context.Context, dir, stdin string, args ...string) (string, error) {
-	full := append([]string{
+	baseArgs := []string{
 		"-c", "credential.helper=",
 		"-c", "credential.helper=!gh auth git-credential",
-	}, args...)
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+	}
+	if !c.allowFileProtocol {
+		baseArgs = append(baseArgs, "-c", "protocol.file.allow=never")
+	}
+	full := append(baseArgs, args...)
 	return runCmd(ctx, dir, c.gitEnv, stdin, "git", full...)
 }
 
@@ -82,27 +89,40 @@ func touch(dir string) {
 	}
 }
 
-// evictExpired deletes cached clones whose last use is older than ttl.
+// evictExpired deletes cached clones whose last use is older than ttl and
+// prunes idle per-repository locks.
 func (c *repoCache) evictExpired(now time.Time) []string {
 	var removed []string
 	owners, _ := os.ReadDir(c.dir)
 	for _, o := range owners {
-		if !o.IsDir() {
+		if !o.IsDir() || strings.HasPrefix(o.Name(), ".") {
 			continue
 		}
 		repos, _ := os.ReadDir(filepath.Join(c.dir, o.Name()))
 		for _, r := range repos {
-			if !r.IsDir() {
+			if !r.IsDir() || strings.HasPrefix(r.Name(), ".") {
 				continue
 			}
 			fullName := o.Name() + "/" + r.Name()
 			unlock := c.lock(fullName)
+			evicted := false
 			if dir := c.repoDir(fullName); !c.isFresh(dir, now) {
 				if err := os.RemoveAll(dir); err == nil {
 					removed = append(removed, fullName)
+					evicted = true
 				}
 			}
 			unlock()
+			if evicted {
+				c.mu.Lock()
+				if l, ok := c.locks[fullName]; ok && l.TryLock() {
+					if !c.isFresh(c.repoDir(fullName), now) {
+						delete(c.locks, fullName)
+					}
+					l.Unlock()
+				}
+				c.mu.Unlock()
+			}
 		}
 		_ = os.Remove(filepath.Join(c.dir, o.Name())) // only succeeds when empty
 	}

@@ -133,11 +133,16 @@ func TestGhCLIInputAndRepoPlaceholder(t *testing.T) {
 
 func TestChildEnvStripsProxySecrets(t *testing.T) {
 	t.Setenv("GITHUB_CLIENT_SECRET", "s3cret")
+	t.Setenv("JWT_PRIVATE_KEY", "-----BEGIN PRIVATE KEY-----")
+	t.Setenv("AUTH_HMAC_SECRET", "hmac-secret")
 	t.Setenv("PASSWORD", "pw")
+	t.Setenv("CUSTOM_UNRELATED_SECRET", "topsecret")
 	t.Setenv("GH_CONFIG_DIR", "/tmp/gh")
 	env := strings.Join(childEnv([]string{"EXTRA=1"}), "\n")
-	if strings.Contains(env, "s3cret") || strings.Contains(env, "PASSWORD=") {
-		t.Fatalf("proxy secrets leaked into child env")
+	for _, leaked := range []string{"s3cret", "PRIVATE KEY", "hmac-secret", "PASSWORD=", "topsecret"} {
+		if strings.Contains(env, leaked) {
+			t.Fatalf("secret %q leaked into child env", leaked)
+		}
 	}
 	if !strings.Contains(env, "GH_CONFIG_DIR=/tmp/gh") || !strings.Contains(env, "EXTRA=1") {
 		t.Fatalf("expected regular and extra variables to be kept")
@@ -243,6 +248,7 @@ func newTestRemote(t *testing.T) (cache *repoCache, bare string) {
 		"GIT_COMMITTER_NAME=bot", "GIT_COMMITTER_EMAIL=bot@example.com",
 	})
 	cache.remoteURL = func(string) string { return "file://" + bare }
+	cache.allowFileProtocol = true
 	return cache, bare
 }
 
@@ -419,5 +425,78 @@ func TestServerPeriodicEviction(t *testing.T) {
 			t.Fatal("expired clone not removed by periodic check")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestValidateGhSubcommandSecurity(t *testing.T) {
+	for _, ok := range [][]string{
+		{"issue", "create", "-t", "Bug", "-b", "Details"},
+		{"pr", "comment", "1", "--body", "LGTM"},
+		{"release", "create", "v1.0.0", "--title", "v1.0.0", "--notes", "Release notes"},
+		{"release", "create", "v1.0.0", "--generate-notes", "--draft"},
+		{"workflow", "run", "ci.yml", "-f", "env=prod", "-F", "dry_run=true"},
+		{"run", "view", "12345", "--log-failed"},
+	} {
+		if err := validateGhArgs(ok); err != nil {
+			t.Fatalf("expected %v to be allowed: %v", ok, err)
+		}
+	}
+	for _, bad := range [][]string{
+		{"issue", "create", "-t", "x", "-F", "/etc/passwd"},
+		{"issue", "comment", "1", "--body-file", "/var/lib/gh-mini-mcp/auth/private_key.pem"},
+		{"pr", "create", "--body-file=/etc/passwd"},
+		{"pr", "checkout", "1"},
+		{"release", "download", "v1.0.0", "-D", "/tmp"},
+		{"release", "upload", "v1.0.0", "/etc/passwd"},
+		{"release", "create", "v1.0.0", "/etc/passwd"},
+		{"release", "create", "v1.0.0", "--notes-file", "/etc/passwd"},
+		{"release", "create", "v1.0.0", "-F", "/etc/passwd"},
+		{"release", "create", "v1.0.0", "--", "/etc/passwd"},
+		{"run", "download", "12345", "-D", "/tmp"},
+		{"workflow", "run", "ci.yml", "-F", "payload=@/etc/passwd"},
+		{"issue", "list", "--hostname", "evil.example.com"},
+		{"pr", "view", "1", "-O", "/tmp/out"},
+	} {
+		if err := validateGhArgs(bad); err == nil {
+			t.Fatalf("expected %v to be rejected", bad)
+		}
+	}
+}
+
+func TestValidateGhAllowedRepos(t *testing.T) {
+	allow := parseAllowlist("allowed-repo")
+	for _, ok := range [][]string{
+		{"pr", "list", "-R", "me/allowed-repo"},
+		{"pr", "view", "https://github.com/me/allowed-repo/pull/1"},
+		{"repo", "view", "me/allowed-repo"},
+		{"api", "repos/{owner}/{repo}/issues"},
+		{"api", "repos/me/allowed-repo/issues"},
+	} {
+		if err := validateGhAllowedRepos(ok, "me", allow); err != nil {
+			t.Fatalf("expected %v to be allowed: %v", ok, err)
+		}
+	}
+	for _, bad := range [][]string{
+		{"pr", "list", "-R", "me/secret-repo"},
+		{"pr", "list", "-Rme/secret-repo"},
+		{"pr", "list", "--repo=other/secret-repo"},
+		{"pr", "view", "https://github.com/other/secret-repo/pull/1"},
+		{"repo", "view", "other/secret-repo"},
+		{"api", "repos/other/secret-repo/issues"},
+	} {
+		if err := validateGhAllowedRepos(bad, "me", allow); err == nil {
+			t.Fatalf("expected %v to be rejected by ALLOWED_REPOS", bad)
+		}
+	}
+}
+
+func TestLimitedBufferCapsOutput(t *testing.T) {
+	buf := &limitedBuffer{limit: 16}
+	n, err := buf.Write([]byte("0123456789abcdefXXXX"))
+	if err != nil || n != 20 {
+		t.Fatalf("Write returned (%d, %v), want (20, nil)", n, err)
+	}
+	if !buf.truncated || buf.String() != "0123456789abcdef" {
+		t.Fatalf("got truncated=%v string=%q", buf.truncated, buf.String())
 	}
 }

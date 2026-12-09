@@ -19,6 +19,7 @@ COMMAND=""
 RESTART=1
 FORCE=0
 PURGE=0
+SKIP_CHECKSUM=0
 
 say() { printf '%s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
@@ -43,6 +44,7 @@ Options:
   --dir <path>     Install directory (default: /usr/local/bin; env INSTALL_DIR)
   --no-restart     install/upgrade: do not restart systemd services using the binary
   --force          install/upgrade: reinstall even if the same version is installed
+  --skip-checksum  install/upgrade: allow install when SHA256SUMS is unavailable
   --purge          uninstall: also delete the systemd unit files of those services
   -h, --help       Show this help
 
@@ -64,6 +66,7 @@ while [ $# -gt 0 ]; do
     --dir=*) INSTALL_DIR="${1#*=}"; shift ;;
     --no-restart) RESTART=0; shift ;;
     --force) FORCE=1; shift ;;
+    --skip-checksum) SKIP_CHECKSUM=1; shift ;;
     --purge) PURGE=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown argument: $1 (see --help)" ;;
@@ -98,7 +101,7 @@ has_systemd() {
 # Unit files in $UNIT_DIR that reference the installed binary path.
 units_using_binary() {
   has_systemd || return 0
-  grep -l -F "$target" "$UNIT_DIR"/*.service 2>/dev/null || true
+  grep -l -F -- "$target" "$UNIT_DIR"/*.service 2>/dev/null || true
 }
 
 # Print "<name> <version>" from a binary. stdin is /dev/null and HOME/cache point
@@ -192,8 +195,10 @@ do_install() {
     [ -n "$expected" ] || die "SHA256SUMS has no entry for $asset"
     [ "$(sha256 "$tmp/$asset")" = "$expected" ] || die "checksum mismatch for $asset"
     say "Checksum verified."
+  elif [ "$SKIP_CHECKSUM" -eq 1 ]; then
+    warn "release $tag has no SHA256SUMS; skipping checksum verification (--skip-checksum)"
   else
-    warn "release $tag has no SHA256SUMS; skipping checksum verification"
+    die "failed to download SHA256SUMS for $tag (pass --skip-checksum to bypass)"
   fi
   chmod 755 "$tmp/$asset"
   got=$(binary_version "$tmp/$asset")
@@ -204,9 +209,10 @@ do_install() {
   need_root_for "$INSTALL_DIR"
   $SUDO mkdir -p "$INSTALL_DIR"
   # Copy next to the target, then rename: atomic, and safe while the old binary runs.
-  $SUDO cp "$tmp/$asset" "$target.new.$$"
-  $SUDO chmod 755 "$target.new.$$"
-  $SUDO mv -f "$target.new.$$" "$target"
+  staged=$($SUDO mktemp "$INSTALL_DIR/.$NAME.new.XXXXXX")
+  $SUDO cp "$tmp/$asset" "$staged"
+  $SUDO chmod 755 "$staged"
+  $SUDO mv -f "$staged" "$target"
   if [ -n "$current" ]; then
     say "Upgraded $target: ${current#"$NAME "} -> $version"
   elif [ "$existed" -eq 1 ]; then

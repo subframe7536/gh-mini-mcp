@@ -6,6 +6,7 @@ import (
 	"errors"
 	"html/template"
 	"net/http"
+	"time"
 
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
@@ -37,6 +38,7 @@ type AuthRouter struct {
 	// prevents oversized cookies when the provider returns many claims.
 	userInfoFields []string
 	flows          *FlowCookies
+	loginLimiter   *utils.RateLimiter
 }
 
 func NewAuthRouter(logger *zap.Logger, passwordHash []string, noProviderAutoSelect bool, userInfoFields []string, flows *FlowCookies, providers ...Provider) (*AuthRouter, error) {
@@ -69,6 +71,7 @@ func NewAuthRouter(logger *zap.Logger, passwordHash []string, noProviderAutoSele
 		noProviderAutoSelect: noProviderAutoSelect,
 		userInfoFields:       userInfoFields,
 		flows:                flows,
+		loginLimiter:         utils.NewRateLimiter(20, time.Minute),
 	}, nil
 }
 
@@ -178,6 +181,10 @@ func (a *AuthRouter) handleLogin(c *gin.Context) {
 }
 
 func (a *AuthRouter) handleLoginPost(c *gin.Context) {
+	if !a.loginLimiter.Allow(c.ClientIP()) {
+		a.renderError(c, http.StatusTooManyRequests, "Too many login attempts; please try again later", nil)
+		return
+	}
 	password := c.PostForm("password")
 	var errorMessage string
 
