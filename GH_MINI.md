@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/subframe7536/gh-mini-mcp/main/insta
 curl -fsSL https://raw.githubusercontent.com/subframe7536/gh-mini-mcp/main/install.sh | sh -s -- uninstall
 ```
 
-[`install.sh`](install.sh) downloads the `gh-mini-mcp` release binary for Linux (`amd64`/`arm64`) or macOS (`arm64`), verifies it against `SHA256SUMS`, and installs it atomically to `/usr/local/bin/gh-mini-mcp` (using `sudo` if needed). "Services" are the units in `/etc/systemd/system` whose unit file references the binary path.
+[`install.sh`](install.sh) downloads the `gh-mini-mcp` release binary for Linux (`amd64`/`arm64`) or macOS (`arm64`), verifies it against the release's `SHA256SUMS` (aborting if that file is missing unless `--skip-checksum` is given), and installs it atomically to `/usr/local/bin/gh-mini-mcp` (using `sudo` if needed). "Services" are the units in `/etc/systemd/system` whose unit file references the binary path.
 
 | Command | Description |
 | :--- | :--- |
@@ -41,13 +41,14 @@ curl -fsSL https://raw.githubusercontent.com/subframe7536/gh-mini-mcp/main/insta
 | `--dir <path>` | Install directory (default: `/usr/local/bin`; env `INSTALL_DIR`) |
 | `--no-restart` | `install`/`upgrade`: do not restart services |
 | `--force` | `install`/`upgrade`: reinstall the same version |
+| `--skip-checksum` | `install`/`upgrade`: allow installing a release that has no `SHA256SUMS` |
 | `--purge` | `uninstall`: also delete the services' unit files |
 
 Windows: download `gh-mini-mcp-windows-amd64.exe` from the [releases](https://github.com/subframe7536/gh-mini-mcp/releases).
 
 ## Tools
 
-Both tools act with the host's authenticated `gh` session (`gh auth login` as the service user; set `GH_CONFIG_DIR` if its config lives elsewhere). Token scopes: `repo`, plus `workflow` to push changes under `.github/workflows/`.
+Both tools act with the host's authenticated `gh` session (`gh auth login` as the service user; set `GH_CONFIG_DIR` if its config lives elsewhere). There is no repository allowlist: the tools can reach every repository and organization that session can. Token scopes: `repo`, `read:org` (organization repositories and `gh repo list <org>`), plus `workflow` to push changes under `.github/workflows/`. For organizations with SAML SSO, authorize the token for each organization; organizations that restrict OAuth app access must approve the GitHub CLI app (or use a personal access token via `GH_TOKEN`).
 
 Use **gh v2.73.0 or newer**. Older versions query Projects (classic), which GitHub has sunset, so `gh pr edit`/`pr view`/`issue view` fail with `GraphQL: Projects (classic) is being deprecated`. Distribution packages are often older (Debian trixie ships 2.46.0); install from [GitHub's package repository](https://github.com/cli/cli/blob/trunk/docs/install_linux.md) instead.
 
@@ -65,16 +66,28 @@ Keeps one blobless clone per repository in `REPO_CACHE_DIR`. Each call clones on
 
 ### `gh_cli`
 
-Runs `gh` via `exec` (no shell). Allowed subcommands: `issue`, `pr`, `run`, `workflow`, `release`, `api`, and `repo view` / `repo list` only. Output above 32 KB is truncated (use `--jq` to keep `gh api` output small).
+Runs `gh` via `exec` (no shell) in an empty work directory (`REPO_CACHE_DIR/.gh-workdir`) that is not a git repository, so commands other than `gh api` need the `repo` argument, `-R owner/name`, or a GitHub URL to know which repository to use. Output above 32 KB is truncated (use `--jq` to keep `gh api` output small), and commands are stopped after 2 minutes (relevant for `run watch` / `pr checks --watch`).
 
-Non-api subcommands are limited to actions that do not touch local files (no `release download`/`upload`, `run download`, `pr checkout`), and flags that read or write local files or switch hosts are rejected: `--body-file`, `--notes-file`, `-F` (issue/pr/release), `--recover`, `--output`/`-O`, `--dir`/`-D`, `--hostname`, and extra file arguments to `release create`. Pass flag values that start with `-` as `--flag=value`.
+Allowed commands:
 
-`gh api` gives full REST/GraphQL access with the host's token, with guards against reading local files or switching hosts: `-F/--field key=@file` is rejected (use `-f`, an inline `-F` value, or the `input` argument), `--input` only accepts `-` (fed from `input`), and `--hostname` is rejected. `gh api` has no `-R`, so the `repo` argument is passed as `GH_REPO` and fills the `{owner}`/`{repo}` placeholders.
+| Subcommand | Actions |
+| :--- | :--- |
+| `issue` | `list`, `view`, `create`, `edit`, `comment`, `close`, `reopen`, `status`, `pin`, `unpin`, `lock`, `unlock`, `transfer`, `delete` |
+| `pr` | `list`, `view`, `diff`, `checks`, `status`, `create`, `edit`, `comment`, `review`, `merge`, `close`, `reopen`, `ready`, `lock`, `unlock`, `update-branch` |
+| `run` | `list`, `view`, `rerun`, `cancel`, `watch`, `delete` |
+| `workflow` | `list`, `view`, `run`, `enable`, `disable` |
+| `release` | `list`, `view`, `create`, `edit`, `delete`, `delete-asset` |
+| `repo` | `view`, `list` |
+| `api` | any endpoint (REST or `graphql`) |
+
+Actions that touch local files (`release download`/`upload`, `run download`, `pr checkout`) are not allowed, and flags that read or write local files or switch hosts are rejected: `--body-file`, `--notes-file`, `-F` (issue/pr/release), `--recover`, `--output`/`-O`, `--dir`/`-D`, `--hostname`, and extra file arguments to `release create`. Pass flag values that start with `-` as `--flag=value`.
+
+`gh api` gives full REST/GraphQL access with the host's token, with guards against reading local files or switching hosts: `-F/--field key=@file` is rejected (use `-f`, an inline `-F` value, or the `input` argument), `--input` only accepts `-` (fed from `input`), and `--hostname` is rejected. `gh api` has no `-R`, so the `repo` argument is passed as `GH_REPO` and fills the `{owner}`/`{repo}` placeholders; endpoints using placeholders therefore require `repo`.
 
 | Argument | Type | Description |
 | :--- | :--- | :--- |
 | `args` | `string[]`, required | e.g. `["pr", "list"]`, `["run", "view", "12345", "--log-failed"]` |
-| `repo` | `string`, optional | Appended as `-R owner/name` unless `args` already has `-R`/`--repo`; for `gh api`, sets the `{owner}/{repo}` placeholders |
+| `repo` | `string`, optional | Needed for repository commands unless `args` has `-R` or a URL. Appended as `-R owner/name` unless `args` already has `-R`/`--repo`; for `gh api`, sets the `{owner}/{repo}` placeholders |
 | `input` | `string`, optional | `gh api` only: request body sent via `--input -`, e.g. a JSON object |
 
 Examples:
@@ -102,6 +115,30 @@ Examples:
 
 The server identifies itself as `gh-mini-mcp`, title **GH Mini**, with an inline 32×32 PNG GitHub mark (data URI) as icon, so clients need no external fetch.
 
+## Access control
+
+Login to the MCP endpoint and repository access are separate:
+
+- **Who can connect** is decided by the proxy's login providers. With GitHub OAuth, create an OAuth App with the callback URL `<EXTERNAL_URL>/.auth/github/callback` and set `GITHUB_ALLOWED_USERS` (exact, case-sensitive GitHub logins) and/or `GITHUB_ALLOWED_ORGS` (every member of those orgs/teams). **If neither is set, any GitHub account can log in** and use the host's `gh` session. The same applies to `GOOGLE_ALLOWED_*` and `OIDC_ALLOWED_*`; `PASSWORD`/`PASSWORD_HASH` adds password login.
+- **What can be reached** is decided by the host's `gh` session (see [Tools](#tools)).
+
+Single-user server (only you can log in; all your repositories and organizations are reachable):
+
+```sh
+# /etc/gh-mini-mcp/env
+GITHUB_CLIENT_ID=...
+GITHUB_CLIENT_SECRET=...
+GITHUB_ALLOWED_USERS=your-login   # do not set GITHUB_ALLOWED_ORGS, PASSWORD*, GOOGLE_*, OIDC_*
+GITHUB_OWNER=your-login
+```
+
+```sh
+sudo -u ghmini env HOME=/var/lib/gh-mini-mcp GH_CONFIG_DIR=/var/lib/gh-mini-mcp/gh \
+  gh auth login --hostname github.com --git-protocol https --scopes repo,read:org,workflow
+```
+
+Any MCP client can register through dynamic client registration, but it only gets a token after one of the allowed users logs in and approves the consent page. Password login and client registration are rate limited to 20 requests per minute per client IP; behind a reverse proxy set `--trusted-proxies` so the real client IP is used.
+
 ## systemd example
 
 ```ini
@@ -113,7 +150,7 @@ After=network-online.target
 [Service]
 User=ghmini
 Group=ghmini
-# GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET / GITHUB_ALLOWED_USERS (login), GITHUB_OWNER, ...
+# GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET / GITHUB_ALLOWED_USERS (see Access control), GITHUB_OWNER, ...
 EnvironmentFile=/etc/gh-mini-mcp/env
 StateDirectory=gh-mini-mcp
 StateDirectoryMode=0700
