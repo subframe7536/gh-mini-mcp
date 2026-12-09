@@ -37,6 +37,7 @@ type IDPRouter struct {
 	authRouter         *auth.AuthRouter
 	consentTitle       string
 	consentDescription string
+	registerLimiter    *utils.RateLimiter
 }
 
 func NewIDPRouter(
@@ -68,14 +69,15 @@ func NewIDPRouter(
 	provider, signer := customCompose(config, repo, privKey)
 
 	return &IDPRouter{
-		repo:        repo,
-		privKey:     privKey,
-		logger:      logger,
-		externalURL: externalURL,
-		hasher:      hasher,
-		provider:    provider,
-		signer:      signer,
-		authRouter:  authRouter,
+		repo:            repo,
+		privKey:         privKey,
+		logger:          logger,
+		externalURL:     externalURL,
+		hasher:          hasher,
+		provider:        provider,
+		signer:          signer,
+		authRouter:      authRouter,
+		registerLimiter: utils.NewRateLimiter(20, time.Minute),
 	}, nil
 }
 
@@ -483,6 +485,10 @@ func isLoopbackHost(host string) bool {
 }
 
 func (a *IDPRouter) handleRegister(c *gin.Context) {
+	if !a.registerLimiter.Allow(c.ClientIP()) {
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "too_many_requests", "error_description": "rate limit exceeded"})
+		return
+	}
 	ctx := c.Request.Context()
 
 	var req registrationRequest
@@ -515,7 +521,7 @@ func (a *IDPRouter) handleRegister(c *gin.Context) {
 	clientID, err := utils.GenerateClientID()
 	if err != nil {
 		a.logger.Error("Failed to generate client ID", zap.Error(err))
-		c.JSON(500, gin.H{"error": "server_error", "error_description": err.Error()})
+		c.JSON(500, gin.H{"error": "server_error", "error_description": "internal server error"})
 		return
 	}
 
@@ -528,14 +534,14 @@ func (a *IDPRouter) handleRegister(c *gin.Context) {
 		clientSecret, err = utils.GenerateClientSecret()
 		if err != nil {
 			a.logger.Error("Failed to generate client secret", zap.Error(err))
-			c.JSON(500, gin.H{"error": "server_error", "error_description": err.Error()})
+			c.JSON(500, gin.H{"error": "server_error", "error_description": "internal server error"})
 			return
 		}
 
 		hashedSecret, err = a.hasher.Hash(ctx, []byte(clientSecret))
 		if err != nil {
 			a.logger.Error("Failed to hash client secret", zap.Error(err))
-			c.JSON(500, gin.H{"error": "server_error", "error_description": err.Error()})
+			c.JSON(500, gin.H{"error": "server_error", "error_description": "internal server error"})
 			return
 		}
 	}
@@ -552,14 +558,14 @@ func (a *IDPRouter) handleRegister(c *gin.Context) {
 	}
 	if err := a.repo.RegisterClient(ctx, client); err != nil {
 		a.logger.Error("Failed to register client", zap.String("client_id", clientID), zap.Error(err))
-		c.JSON(500, gin.H{"error": "server_error", "error_description": err.Error()})
+		c.JSON(500, gin.H{"error": "server_error", "error_description": "internal server error"})
 		return
 	}
 
 	registrationClientURI, err := url.JoinPath(RegistrationEndpoint, clientID)
 	if err != nil {
 		a.logger.Error("Failed to create registration client URI", zap.String("client_id", clientID), zap.Error(err))
-		c.JSON(500, gin.H{"error": "server_error", "error_description": err.Error()})
+		c.JSON(500, gin.H{"error": "server_error", "error_description": "internal server error"})
 		return
 	}
 
@@ -598,19 +604,19 @@ func (a *IDPRouter) handleOauthAuthorizationServer(c *gin.Context) {
 	authorizationEndpoint, err := url.JoinPath(a.externalURL, AuthorizationEndpoint)
 	if err != nil {
 		a.logger.Error("Failed to create authorization endpoint URL", zap.Error(err))
-		c.JSON(500, gin.H{"error": "server_error", "error_description": err.Error()})
+		c.JSON(500, gin.H{"error": "server_error", "error_description": "internal server error"})
 		return
 	}
 	tokenEndpoint, err := url.JoinPath(a.externalURL, TokenEndpoint)
 	if err != nil {
 		a.logger.Error("Failed to create token endpoint URL", zap.Error(err))
-		c.JSON(500, gin.H{"error": "server_error", "error_description": err.Error()})
+		c.JSON(500, gin.H{"error": "server_error", "error_description": "internal server error"})
 		return
 	}
 	registrationEndpoint, err := url.JoinPath(a.externalURL, RegistrationEndpoint)
 	if err != nil {
 		a.logger.Error("Failed to create registration endpoint URL", zap.Error(err))
-		c.JSON(500, gin.H{"error": "server_error", "error_description": err.Error()})
+		c.JSON(500, gin.H{"error": "server_error", "error_description": "internal server error"})
 		return
 	}
 

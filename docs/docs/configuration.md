@@ -64,6 +64,8 @@ Both values are plain text. The client ID, redirect URI, and requested scopes ar
 | `--github-allowed-users` | `GITHUB_ALLOWED_USERS` | -       | Comma-separated list of allowed GitHub users (usernames)                                                                         |
 | `--github-allowed-orgs`  | `GITHUB_ALLOWED_ORGS`  | -       | Comma-separated list of allowed GitHub organizations. You can also restrict access to specific teams using the format `Org:Team` |
 
+A user is allowed if their login is in `--github-allowed-users` (exact, case-sensitive match) or they belong to one of `--github-allowed-orgs`. If neither option is set, any GitHub account can log in.
+
 If using GitHub Enterprise Server or Cloud, set `--github-url` to the instance URL (eg `https://github.example.com`) and `--github-api-url` to the base of the instance's API URL (eg `https://github.example.com/api/v3`).
 
 #### Generic OIDC
@@ -212,5 +214,7 @@ Set `REFRESH_TOKEN_GRACE_PERIOD=30s` or pass `--refresh-token-grace-period 30s`.
 | `--header-mapping-base`         | `HEADER_MAPPING_BASE`         | `/userinfo` | JSON pointer base path for header mapping claims lookup (e.g., `/userinfo` or `/`)                    |
 | `--http-streaming-only`         | `HTTP_STREAMING_ONLY`         | `false`     | Reject SSE (GET) requests and keep the backend operating in HTTP streaming-only mode                  |
 | `--trusted-proxies`             | `TRUSTED_PROXIES`             | -           | Comma-separated list of trusted proxies (IP addresses or CIDR ranges)                                 |
+
+Password login (`POST /.auth/login`) and dynamic client registration (`/.idp/register`) are rate limited to 20 requests per minute per client IP. Behind a reverse proxy, set `TRUSTED_PROXIES` to the proxy's addresses so the real client IP is taken from `X-Forwarded-For`; otherwise all clients share the proxy's IP and therefore one rate-limit bucket.
 
 For practical configuration examples including environment variables, Docker Compose, and Kubernetes deployments, see the [Configuration Examples](./examples.md) page.

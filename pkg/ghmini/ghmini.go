@@ -31,19 +31,19 @@ const (
 
 	defaultCacheTTL           = 4 * time.Hour
 	defaultCacheCheckInterval = time.Hour
+	defaultCmdTimeout         = 2 * time.Minute
 	maxGhOutput               = 32768
+	maxCmdOutput              = maxGhOutput + 4096
 )
 
 // Version is the gh-mini version. Release builds override it with
 // -ldflags "-X github.com/sigbit/mcp-auth-proxy/v2/pkg/ghmini.Version=<version>".
-var Version = "0.5.0"
+var Version = "0.6.0"
 
 // Config configures the gh-mini tools.
 type Config struct {
 	// Owner is the default owner for repo arguments without "owner/".
 	Owner string
-	// AllowedRepos optionally restricts repositories ("name" or "owner/name").
-	AllowedRepos map[string]struct{}
 	// AuthorName and AuthorEmail are used for apply_patch commits.
 	AuthorName  string
 	AuthorEmail string
@@ -54,12 +54,11 @@ type Config struct {
 	CacheCheckInterval time.Duration
 }
 
-// ConfigFromEnv reads GITHUB_OWNER, ALLOWED_REPOS, GIT_AUTHOR_NAME,
-// GIT_AUTHOR_EMAIL, REPO_CACHE_DIR, REPO_CACHE_TTL and REPO_CACHE_CHECK_INTERVAL.
+// ConfigFromEnv reads GITHUB_OWNER, GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL,
+// REPO_CACHE_DIR, REPO_CACHE_TTL and REPO_CACHE_CHECK_INTERVAL.
 func ConfigFromEnv() (Config, error) {
 	cfg := Config{
 		Owner:              os.Getenv("GITHUB_OWNER"),
-		AllowedRepos:       parseAllowlist(os.Getenv("ALLOWED_REPOS")),
 		AuthorName:         os.Getenv("GIT_AUTHOR_NAME"),
 		AuthorEmail:        os.Getenv("GIT_AUTHOR_EMAIL"),
 		CacheDir:           os.Getenv("REPO_CACHE_DIR"),
@@ -115,8 +114,17 @@ func NewServer(ctx context.Context, cfg Config) (*server.MCPServer, error) {
 	if err := os.MkdirAll(cfg.CacheDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create repo cache dir: %w", err)
 	}
+	absCacheDir, err := filepath.Abs(cfg.CacheDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve repo cache dir: %w", err)
+	}
+	ghWorkDir := filepath.Join(absCacheDir, ".gh-workdir")
+	if err := os.MkdirAll(ghWorkDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create gh work dir: %w", err)
+	}
 	cache := newRepoCache(cfg.CacheDir, cfg.CacheTTL, []string{
 		"GIT_TERMINAL_PROMPT=0",
+		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_AUTHOR_NAME=" + cfg.AuthorName,
 		"GIT_AUTHOR_EMAIL=" + cfg.AuthorEmail,
 		"GIT_COMMITTER_NAME=" + cfg.AuthorName,
@@ -163,7 +171,7 @@ func NewServer(ctx context.Context, cfg Config) (*server.MCPServer, error) {
 		if in.CreateBranch && strings.TrimSpace(in.Branch) == "" {
 			return mcp.NewToolResultError("branch is required when create_branch is true"), nil
 		}
-		fullName, _, err := resolveRepo(in.Repo, cfg.Owner, cfg.AllowedRepos)
+		fullName, _, err := resolveRepo(in.Repo, cfg.Owner)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
@@ -175,14 +183,21 @@ func NewServer(ctx context.Context, cfg Config) (*server.MCPServer, error) {
 	})
 	s.AddTool(mcp.NewTool("gh_cli",
 		mcp.WithDescription("Run allowlisted gh CLI subcommands (issue, pr, run, workflow, release, repo view/list, api) on the host. "+
-			"For gh api, use {owner}/{repo} placeholders with the repo argument, -f/-F fields or the input argument for a JSON body, and --jq to keep output small; reading local files (-F key=@file, --input <file>) is not allowed."),
-		mcp.WithString("repo", mcp.Description("Optional repository, e.g. maple-font or subframe7536/maple-font. Passed as -R, or for gh api as the {owner}/{repo} placeholder value")),
+			"For gh api, use {owner}/{repo} placeholders with the repo argument, -f/-F fields or the input argument for a JSON body, and --jq to keep output small; reading or writing local files is not allowed."),
+		mcp.WithString("repo", mcp.Description("Repository, e.g. maple-font or subframe7536/maple-font. Passed as -R, or for gh api as the {owner}/{repo} placeholder value. gh does not run inside a checkout, so set this (or pass -R or a GitHub URL in args) for repository commands")),
 		mcp.WithArray("args", mcp.Required(), mcp.WithStringItems(), mcp.Description("gh CLI arguments, e.g. ['pr', 'list'], ['run', 'view', '12345'] or ['api', 'repos/{owner}/{repo}/pulls/1', '-X', 'PATCH', '-f', 'title=New title']")),
 		mcp.WithString("input", mcp.Description("Optional request body for gh api (sent as --input -), e.g. a JSON object")),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args := req.GetStringSlice("args", nil)
 		if err := validateGhArgs(args); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
+		}
+		var fullName string
+		if repo := strings.TrimSpace(req.GetString("repo", "")); repo != "" {
+			var err error
+			if fullName, _, err = resolveRepo(repo, cfg.Owner); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
 		}
 		args = append([]string(nil), args...)
 		isAPI := args[0] == "api"
@@ -195,12 +210,9 @@ func NewServer(ctx context.Context, cfg Config) (*server.MCPServer, error) {
 				args = append(args, "--input", "-")
 			}
 		}
-		var extraEnv []string
-		if repo := strings.TrimSpace(req.GetString("repo", "")); repo != "" {
-			fullName, _, err := resolveRepo(repo, cfg.Owner, cfg.AllowedRepos)
-			if err != nil {
-				return mcp.NewToolResultError(err.Error()), nil
-			}
+		// Keep gh from discovering a git repository above the isolated work dir.
+		extraEnv := []string{"GIT_CEILING_DIRECTORIES=" + absCacheDir}
+		if fullName != "" {
 			switch {
 			case isAPI:
 				// gh api has no -R; GH_REPO fills the {owner}/{repo} placeholders.
@@ -209,7 +221,7 @@ func NewServer(ctx context.Context, cfg Config) (*server.MCPServer, error) {
 				args = append(args, "-R", fullName)
 			}
 		}
-		out, err := runCmd(ctx, "", extraEnv, input, "gh", args...)
+		out, err := runCmd(ctx, ghWorkDir, extraEnv, input, "gh", args...)
 		if len(out) > maxGhOutput {
 			out = out[:maxGhOutput] + "\n... (truncated)"
 		}
@@ -244,6 +256,38 @@ var allowedGhSubcommands = map[string]bool{
 	"api":      true,
 }
 
+// allowedGhSubcommandActions restricts each non-api subcommand to actions that
+// do not read or write local host files or mutate a local git checkout
+// (excluding e.g. release download/upload, run download, pr checkout).
+var allowedGhSubcommandActions = map[string]map[string]bool{
+	"issue": {
+		"list": true, "view": true, "create": true, "edit": true,
+		"comment": true, "close": true, "reopen": true, "status": true,
+		"pin": true, "unpin": true, "lock": true, "unlock": true,
+		"transfer": true, "delete": true,
+	},
+	"pr": {
+		"list": true, "view": true, "diff": true, "checks": true,
+		"status": true, "create": true, "edit": true, "comment": true,
+		"review": true, "merge": true, "close": true, "reopen": true,
+		"ready": true, "lock": true, "unlock": true, "update-branch": true,
+	},
+	"run": {
+		"list": true, "view": true, "rerun": true, "cancel": true,
+		"watch": true, "delete": true,
+	},
+	"workflow": {
+		"list": true, "view": true, "run": true, "enable": true, "disable": true,
+	},
+	"release": {
+		"list": true, "view": true, "create": true, "edit": true,
+		"delete": true, "delete-asset": true,
+	},
+	"repo": {
+		"view": true, "list": true,
+	},
+}
+
 func validateGhArgs(args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("args is required")
@@ -252,11 +296,135 @@ func validateGhArgs(args []string) error {
 	if !allowedGhSubcommands[sub] {
 		return fmt.Errorf("subcommand %q is not allowed (allowed: issue, pr, run, workflow, release, repo, api)", sub)
 	}
+	if sub == "api" {
+		return validateGhAPIArgs(args[1:])
+	}
 	if sub == "repo" && (len(args) < 2 || (args[1] != "view" && args[1] != "list")) {
 		return fmt.Errorf("gh repo only allows 'view' or 'list'")
 	}
-	if sub == "api" {
-		return validateGhAPIArgs(args[1:])
+	if len(args) < 2 {
+		return fmt.Errorf("gh %s requires an action", sub)
+	}
+	action := args[1]
+	if !allowedGhSubcommandActions[sub][action] {
+		return fmt.Errorf("gh %s %q is not allowed", sub, action)
+	}
+	return validateGhSubcommandArgs(sub, action, args[2:])
+}
+
+// deniedGhLongFlags are long flags of non-api gh subcommands that read or
+// write local host files or target another host.
+var deniedGhLongFlags = map[string]string{
+	"--hostname":   "--hostname is not allowed",
+	"--body-file":  "--body-file is not allowed; pass content inline with --body",
+	"--notes-file": "--notes-file is not allowed; pass content inline with --notes",
+	"--recover":    "--recover is not allowed (it reads a local file)",
+	"--output":     "--output is not allowed",
+	"--dir":        "--dir is not allowed",
+}
+
+// releaseCreateValueFlags and releaseCreateValueShorthands are the flags of
+// `gh release create` that take a value. Every other flag is treated as
+// boolean, so an unknown flag can only over-count positional arguments
+// (fail closed) and never hide a local file upload argument.
+var releaseCreateValueFlags = map[string]bool{
+	"--discussion-category": true,
+	"--notes":               true,
+	"--notes-start-tag":     true,
+	"--target":              true,
+	"--title":               true,
+	"--repo":                true,
+}
+
+var releaseCreateValueShorthands = map[byte]bool{'n': true, 't': true, 'R': true}
+
+// shortFlagValue returns the value of shorthand flag a[j] that takes a value,
+// either the rest of the group (pflag also accepts "-X=value") or the next
+// argument, and how many extra arguments were consumed.
+func shortFlagValue(args []string, i, j int) (value string, consumed int, ok bool) {
+	if rest := args[i][j+1:]; rest != "" {
+		return strings.TrimPrefix(rest, "="), 0, true
+	}
+	if i+1 >= len(args) {
+		return "", 0, false
+	}
+	return args[i+1], 1, true
+}
+
+// validateGhSubcommandArgs rejects flags and arguments that read or write local
+// host files or target another host across non-api gh subcommands.
+func validateGhSubcommandArgs(sub, action string, args []string) error {
+	disallowF := sub == "issue" || sub == "pr" || sub == "release"
+	releaseCreate := sub == "release" && action == "create"
+	fail := func(format string, a ...any) error {
+		return fmt.Errorf("gh %s %s: "+format, append([]any{sub, action}, a...)...)
+	}
+	checkFieldFile := func(v string) error {
+		if _, value, ok := strings.Cut(v, "="); ok && strings.HasPrefix(value, "@") {
+			return fail("reading values from files (%q) is not allowed", v)
+		}
+		return nil
+	}
+
+	positional := 0
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			positional += len(args) - i - 1
+			i = len(args)
+		case strings.HasPrefix(a, "--"):
+			name, value, hasValue := strings.Cut(a, "=")
+			if msg, denied := deniedGhLongFlags[name]; denied {
+				return fail("%s", msg)
+			}
+			isField := sub == "workflow" && name == "--field"
+			if !isField && !(releaseCreate && releaseCreateValueFlags[name]) {
+				continue
+			}
+			if !hasValue {
+				if i+1 >= len(args) {
+					return fail("%s needs a value", name)
+				}
+				i++
+				value = args[i]
+			}
+			if isField {
+				if err := checkFieldFile(value); err != nil {
+					return err
+				}
+			}
+		case len(a) > 1 && a[0] == '-':
+			for j := 1; j < len(a); j++ {
+				c := a[j]
+				if c == 'O' || c == 'D' {
+					return fail("-%c is not allowed (pass values starting with '-' as --flag=value)", c)
+				}
+				if c == 'F' && disallowF {
+					return fail("-F (reading from local files) is not allowed")
+				}
+				isField := sub == "workflow" && (c == 'F' || c == 'f')
+				if !isField && c != 'R' && !(releaseCreate && releaseCreateValueShorthands[c]) {
+					continue
+				}
+				value, consumed, ok := shortFlagValue(args, i, j)
+				if !ok {
+					return fail("-%c needs a value", c)
+				}
+				i += consumed
+				if isField && c == 'F' {
+					if err := checkFieldFile(value); err != nil {
+						return err
+					}
+				}
+				break
+			}
+		default:
+			positional++
+		}
+	}
+	if releaseCreate && positional > 1 {
+		return fmt.Errorf("gh release create: uploading local files as release assets is not allowed")
 	}
 	return nil
 }
@@ -359,7 +527,8 @@ func hasInputFlag(args []string) bool {
 
 func hasRepoFlag(args []string) bool {
 	for _, a := range args {
-		if a == "-R" || a == "--repo" || strings.HasPrefix(a, "--repo=") {
+		if a == "--repo" || strings.HasPrefix(a, "--repo=") ||
+			(len(a) > 1 && a[0] == '-' && a[1] != '-' && strings.IndexByte(a, 'R') > 0) {
 			return true
 		}
 	}
@@ -368,22 +537,12 @@ func hasRepoFlag(args []string) bool {
 
 var namePartRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
-func parseAllowlist(raw string) map[string]struct{} {
-	set := make(map[string]struct{})
-	for _, item := range strings.Split(raw, ",") {
-		if item = strings.TrimSpace(item); item != "" {
-			set[item] = struct{}{}
-		}
-	}
-	return set
-}
-
 func validNamePart(s string) bool {
 	return namePartRe.MatchString(s) && s != "." && s != ".."
 }
 
 // resolveRepo turns "name" or "owner/name" into a validated "owner/name".
-func resolveRepo(input, defaultOwner string, allowlist map[string]struct{}) (fullName, repoName string, err error) {
+func resolveRepo(input, defaultOwner string) (fullName, repoName string, err error) {
 	input = strings.TrimSuffix(strings.TrimSpace(input), ".git")
 	if input == "" {
 		return "", "", fmt.Errorf("repo is required")
@@ -398,57 +557,117 @@ func resolveRepo(input, defaultOwner string, allowlist map[string]struct{}) (ful
 		return "", "", fmt.Errorf("invalid repository %q", input)
 	}
 	fullName, repoName = owner+"/"+name, name
-	if len(allowlist) > 0 {
-		if _, ok := allowlist[repoName]; !ok {
-			if _, okFull := allowlist[fullName]; !okFull {
-				return "", "", fmt.Errorf("repository %q is not in ALLOWED_REPOS", fullName)
-			}
-		}
-	}
 	return fullName, repoName, nil
 }
 
-// proxySecretEnv lists environment variables that configure the auth proxy and
-// must not leak into git or gh child processes.
-var proxySecretEnv = map[string]bool{
-	"AUTH_HMAC_SECRET":     true,
-	"GITHUB_CLIENT_ID":     true,
-	"GITHUB_CLIENT_SECRET": true,
-	"GITHUB_ALLOWED_USERS": true,
-	"GITHUB_ALLOWED_ORGS":  true,
-	"GOOGLE_CLIENT_ID":     true,
-	"GOOGLE_CLIENT_SECRET": true,
-	"OIDC_CLIENT_ID":       true,
-	"OIDC_CLIENT_SECRET":   true,
-	"PASSWORD":             true,
-	"PASSWORD_HASH":        true,
-	"PROXY_BEARER_TOKEN":   true,
-	"PROXY_HEADERS":        true,
-	"REPOSITORY_DSN":       true,
+// allowedChildEnv is the allowlist of host environment variables passed to git
+// and gh child processes so proxy secrets (JWT_PRIVATE_KEY, AUTH_HMAC_SECRET,
+// OAuth client secrets, passwords, DB DSNs, etc.) never leak.
+var allowedChildEnv = map[string]bool{
+	"PATH":                    true,
+	"HOME":                    true,
+	"USER":                    true,
+	"LOGNAME":                 true,
+	"TMPDIR":                  true,
+	"TEMP":                    true,
+	"TMP":                     true,
+	"LANG":                    true,
+	"LC_ALL":                  true,
+	"LC_CTYPE":                true,
+	"TERM":                    true,
+	"TZ":                      true,
+	"NO_COLOR":                true,
+	"CLICOLOR":                true,
+	"HTTP_PROXY":              true,
+	"HTTPS_PROXY":             true,
+	"NO_PROXY":                true,
+	"ALL_PROXY":               true,
+	"http_proxy":              true,
+	"https_proxy":             true,
+	"no_proxy":                true,
+	"all_proxy":               true,
+	"SSL_CERT_FILE":           true,
+	"SSL_CERT_DIR":            true,
+	"CURL_CA_BUNDLE":          true,
+	"SSH_AUTH_SOCK":           true,
+	"GITHUB_TOKEN":            true,
+	"GH_TOKEN":                true,
+	"GH_ENTERPRISE_TOKEN":     true,
+	"GITHUB_ENTERPRISE_TOKEN": true,
+	"GH_HOST":                 true,
+	"GH_CONFIG_DIR":           true,
+	"GH_PROMPT_DISABLED":      true,
+	"GH_NO_UPDATE_NOTIFIER":   true,
+	"GH_PAGER":                true,
+	"GH_FORCE_TTY":            true,
+	"PAGER":                   true,
+	"EDITOR":                  true,
+	"VISUAL":                  true,
+	"XDG_CONFIG_HOME":         true,
+	"XDG_CACHE_HOME":          true,
+	"XDG_DATA_HOME":           true,
+	"XDG_STATE_HOME":          true,
+	"XDG_RUNTIME_DIR":         true,
 }
 
-// childEnv returns the current environment without proxy secrets, plus extra.
+// childEnv returns only allowlisted host environment variables, plus extra.
 func childEnv(extra []string) []string {
-	env := make([]string, 0, len(os.Environ())+len(extra))
+	env := make([]string, 0, len(allowedChildEnv)+len(extra))
 	for _, kv := range os.Environ() {
 		key, _, _ := strings.Cut(kv, "=")
-		if !proxySecretEnv[key] {
+		if allowedChildEnv[key] {
 			env = append(env, kv)
 		}
 	}
 	return append(env, extra...)
 }
 
+// limitedBuffer caps captured command output in memory while discarding excess
+// bytes so a verbose child process cannot exhaust server memory.
+type limitedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if b.limit <= 0 {
+		return len(p), nil
+	}
+	rem := b.limit - b.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			b.buf.Write(p[:rem])
+			b.truncated = true
+		} else {
+			b.buf.Write(p)
+		}
+	} else if len(p) > 0 {
+		b.truncated = true
+	}
+	return len(p), nil
+}
+
+func (b *limitedBuffer) String() string {
+	return b.buf.String()
+}
+
 func runCmd(ctx context.Context, dir string, extraEnv []string, stdin string, name string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
+	cmdCtx := ctx
+	var cancel context.CancelFunc
+	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > defaultCmdTimeout {
+		cmdCtx, cancel = context.WithTimeout(ctx, defaultCmdTimeout)
+		defer cancel()
+	}
+	cmd := exec.CommandContext(cmdCtx, name, args...)
 	cmd.Dir = dir
 	cmd.Env = childEnv(extraEnv)
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	out := &limitedBuffer{limit: maxCmdOutput}
+	cmd.Stdout = out
+	cmd.Stderr = out
 	err := cmd.Run()
 	return out.String(), err
 }

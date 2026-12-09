@@ -162,3 +162,28 @@ func TestConsentFormShowsClientAndRedirectURI(t *testing.T) {
 	require.Contains(t, string(body), regResp.ClientID, "consent form must identify the client")
 	require.Contains(t, string(body), "http://localhost:8080/callback", "consent form must show where the result will be sent")
 }
+
+func TestRegistrationRateLimit(t *testing.T) {
+	server, _, _ := setupTestServer(t)
+	regReq := registrationRequest{
+		ClientName:              "Flood Client",
+		GrantTypes:              []string{"authorization_code"},
+		ResponseTypes:           []string{"code"},
+		TokenEndpointAuthMethod: "none",
+		RedirectURIs:            []string{"https://app.example.com/cb"},
+	}
+	reqBody, err := json.Marshal(regReq)
+	require.NoError(t, err)
+
+	var got429 bool
+	for i := 0; i < 25; i++ {
+		resp, err := http.Post(server.URL+RegistrationEndpoint, "application/json", bytes.NewReader(reqBody))
+		require.NoError(t, err)
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusTooManyRequests {
+			got429 = true
+			break
+		}
+	}
+	require.True(t, got429, "expected rate limiting after 20 registrations")
+}

@@ -24,13 +24,21 @@ type applyPatchInput struct {
 // across apply_patch calls. Clones unused for longer than ttl are deleted.
 // Git authenticates with the host's gh session via "gh auth git-credential".
 type repoCache struct {
-	dir       string
-	ttl       time.Duration
-	gitEnv    []string
-	remoteURL func(fullName string) string
+	dir               string
+	ttl               time.Duration
+	gitEnv            []string
+	remoteURL         func(fullName string) string
+	allowFileProtocol bool
 
 	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	locks map[string]*repoLock
+}
+
+// repoLock serializes work on one clone. refs counts holders and waiters so
+// the entry is only dropped from repoCache.locks when nobody can still use it.
+type repoLock struct {
+	mu   sync.Mutex
+	refs int
 }
 
 func newRepoCache(dir string, ttl time.Duration, gitEnv []string) *repoCache {
@@ -41,7 +49,7 @@ func newRepoCache(dir string, ttl time.Duration, gitEnv []string) *repoCache {
 		remoteURL: func(fullName string) string {
 			return "https://github.com/" + fullName + ".git"
 		},
-		locks: make(map[string]*sync.Mutex),
+		locks: make(map[string]*repoLock),
 	}
 }
 
@@ -49,12 +57,20 @@ func (c *repoCache) lock(fullName string) func() {
 	c.mu.Lock()
 	l, ok := c.locks[fullName]
 	if !ok {
-		l = &sync.Mutex{}
+		l = &repoLock{}
 		c.locks[fullName] = l
 	}
+	l.refs++
 	c.mu.Unlock()
-	l.Lock()
-	return l.Unlock
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		c.mu.Lock()
+		if l.refs--; l.refs == 0 {
+			delete(c.locks, fullName)
+		}
+		c.mu.Unlock()
+	}
 }
 
 func (c *repoCache) repoDir(fullName string) string {
@@ -62,10 +78,16 @@ func (c *repoCache) repoDir(fullName string) string {
 }
 
 func (c *repoCache) git(ctx context.Context, dir, stdin string, args ...string) (string, error) {
-	full := append([]string{
+	baseArgs := []string{
 		"-c", "credential.helper=",
 		"-c", "credential.helper=!gh auth git-credential",
-	}, args...)
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+	}
+	if !c.allowFileProtocol {
+		baseArgs = append(baseArgs, "-c", "protocol.file.allow=never")
+	}
+	full := append(baseArgs, args...)
 	return runCmd(ctx, dir, c.gitEnv, stdin, "git", full...)
 }
 
@@ -87,12 +109,12 @@ func (c *repoCache) evictExpired(now time.Time) []string {
 	var removed []string
 	owners, _ := os.ReadDir(c.dir)
 	for _, o := range owners {
-		if !o.IsDir() {
+		if !o.IsDir() || strings.HasPrefix(o.Name(), ".") {
 			continue
 		}
 		repos, _ := os.ReadDir(filepath.Join(c.dir, o.Name()))
 		for _, r := range repos {
-			if !r.IsDir() {
+			if !r.IsDir() || strings.HasPrefix(r.Name(), ".") {
 				continue
 			}
 			fullName := o.Name() + "/" + r.Name()
