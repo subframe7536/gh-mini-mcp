@@ -38,7 +38,7 @@ const (
 
 // Version is the gh-mini version. Release builds override it with
 // -ldflags "-X github.com/sigbit/mcp-auth-proxy/v2/pkg/ghmini.Version=<version>".
-var Version = "0.5.0"
+var Version = "0.6.0"
 
 // Config configures the gh-mini tools.
 type Config struct {
